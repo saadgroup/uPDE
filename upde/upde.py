@@ -2554,38 +2554,43 @@ def _upwind_flux_2d(F, a, phi, d, axis, bc_lo='none', bc_hi='none', solid=None):
     return _upwind_flux(F, a, phi, d, axis, bc_lo, bc_hi, solid)
 
 
+def _central_flux(F, d, axis=0, bc_lo='none', bc_hi='none', solid=None):
+    """
+    Central differencing of a nodal flux, dF/d{axis} (1D or 2D).
+    One-sided at every non-periodic edge.
+    """
+    per  = 'periodic' if bc_lo == 'periodic' else 'none'
+    l, r = _neighbors(F, axis, per)
+    l, r = _wall_fluxes(l, F, r, solid, axis, per, per)
+    if per != 'periodic':
+        _extrapolate_edges(F, l, r, axis)
+    return (r - l) / (2.0 * d)
+
+
 def _central_flux_1d(F, dx, bc_lo='none', bc_hi='none', solid=None):
-    """Central differencing of flux  dF/dx  in 1D (ghosts as _ghost_pad)."""
-    Fp = _ghost_pad(F, 0, bc_lo, bc_hi)
-    l, r = _wall_fluxes(Fp[:-2], F, Fp[2:], solid, 0, bc_lo, bc_hi)
-    return (r - l) / (2.0 * dx)
+    return _central_flux(F, dx, 0, bc_lo, bc_hi, solid)
 
 
 def _central_flux_2d(F, d, axis, bc_lo='none', bc_hi='none', solid=None):
-    """Central differencing of flux  dF/d{axis}  in 2D."""
-    n     = F.shape[axis]
-    F_ext = _ghost_pad(F, axis, bc_lo, bc_hi)
-    F_r   = np.take(F_ext, range(2, n+2), axis=axis)
-    F_l   = np.take(F_ext, range(0, n),   axis=axis)
-    F_l, F_r = _wall_fluxes(F_l, F, F_r, solid, axis, bc_lo, bc_hi)
-    return (F_r - F_l) / (2.0 * d)
+    return _central_flux(F, d, axis, bc_lo, bc_hi, solid)
+
+
+def _convect_central(phi, c, d, axis=0, bc_lo='none', bc_hi='none', solid=None):
+    """
+    Convective form  c * dphi/d{axis}  with central differences (1D or 2D).
+    One-sided at every non-periodic edge.
+    """
+    per  = 'periodic' if bc_lo == 'periodic' else 'none'
+    l, r = _derivative_neighbors(phi, axis, solid, per)
+    return c * (r - l) / (2.0 * d)
 
 
 def _convect_central_1d(phi, c, dx, bc_lo='none', bc_hi='none', solid=None):
-    """Convective form  c * dphi/dx  with second-order central differences."""
-    p = _ghost_pad(phi, 0, bc_lo, bc_hi)
-    l, r = _wall_values(p[:-2], phi, p[2:], solid, 0, bc_lo, bc_hi)
-    return c * (r - l) / (2.0 * dx)
+    return _convect_central(phi, c, dx, 0, bc_lo, bc_hi, solid)
 
 
 def _convect_central_2d(phi, c, d, axis, bc_lo='none', bc_hi='none', solid=None):
-    """Convective form  c * dphi/d{axis}  with second-order central differences."""
-    n       = phi.shape[axis]
-    phi_ext = _ghost_pad(phi, axis, bc_lo, bc_hi)
-    phi_r   = np.take(phi_ext, range(2, n+2), axis=axis)
-    phi_l   = np.take(phi_ext, range(0, n),   axis=axis)
-    phi_l, phi_r = _wall_values(phi_l, phi, phi_r, solid, axis, bc_lo, bc_hi)
-    return c * (phi_r - phi_l) / (2.0 * d)
+    return _convect_central(phi, c, d, axis, bc_lo, bc_hi, solid)
 
 
 def _limited_slope(dm, dp, limiter):

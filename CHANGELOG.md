@@ -26,6 +26,8 @@
   zero-flux walls. `Dx`, `Dy`, `Div_x`, `Div_y` returned half the derivative at walls. All are
   now consistent, and use the BCs of the field they act on. `NavierStokes2D` results change
   near walls and outlets.
+- `add_advection` and `add_flux` with `scheme='central'` used half the derivative at an outlet,
+  which reflected part of the signal back into the domain.
 - The Jacobian pattern for `BDF`, `Radau`, `LSODA` and `solve_steady()` left out the coupling
   between fields when a callable used `**fields`, as `NavierStokes2D`, `GrayScott` and
   `WaveEquation` do.

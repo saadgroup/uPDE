@@ -7,6 +7,7 @@ Covers
   agreement   — k*Dxx equals add_diffusion for every BC
   ownership   — operators use the BCs of the field they act on
   outflow     — a pulse leaves through a Neumann or open end
+  central     — add_advection and add_flux, scheme='central', at an outlet
   expressions — Dxx(T**2) works at zero flux; a nonzero g is an error
   sparsity    — the Jacobian pattern covers every operator and factory
   channel     — NavierStokes2D reaches the parabolic profile at the outlet
@@ -135,6 +136,59 @@ class TestOutflow:
         assert np.max(np.abs(sol.u[:, -1])) < 5e-3
 
 
+class TestCentralSchemes:
+
+    ADD = {
+        'add_advection': lambda eq: eq.add_advection(velocity=2.0, scheme='central'),
+        'add_flux':      lambda eq: eq.add_flux(flux=lambda T: 2.0 * T, scheme='central'),
+    }
+
+    @pytest.mark.parametrize('how', ADD)
+    @pytest.mark.parametrize('bc', ['none', 'neumann'])
+    def test_pulse_leaves(self, how, bc):
+        x  = np.linspace(0.0, 1.0, 201)
+        eq = PDE('T', x=x)
+        self.ADD[how](eq)
+        eq.set_bc(side='left', kind='dirichlet', value=0.0)
+        if bc == 'neumann':
+            eq.set_bc(side='right', kind='neumann', value=0.0)
+        eq.set_ic(np.exp(-((x - 0.4) / 0.08)**2))
+        sol = eq.solve(t_span=(0, 0.75), rtol=1e-7, atol=1e-9)
+        assert np.max(np.abs(sol.T[:, -1])) < 5e-3
+
+    @pytest.mark.parametrize('how', ADD)
+    def test_second_order_with_outlet_slope(self, how):
+        err = []
+        for n in (41, 81, 161):
+            x  = np.linspace(0.0, 1.0, n)
+            eq = PDE('T', x=x)
+            self.ADD[how](eq)
+            eq.add_diffusion(diffusivity=0.5)
+            eq.add_source(expr=lambda x: 2 * COS(x) + 0.5 * SIN(x))
+            eq.set_bc(side='left',  kind='dirichlet', value=0.0)
+            eq.set_bc(side='right', kind='neumann',   value=COS(1.0))
+            sol = eq.solve_steady()
+            assert sol.success, sol.message
+            err.append(np.max(np.abs(sol.T - SIN(x))))
+        assert err[-1] < 1e-5 and _order(err) > 1.9
+
+    @pytest.mark.parametrize('axis', [0, 1])
+    def test_2d_matches_1d(self, axis):
+        s   = np.linspace(0.0, 1.0, 15)
+        f   = 1.0 + SIN(3 * s)
+        T   = np.tile(f[:, None], (1, 15)) if axis == 0 else np.tile(f, (15, 1))
+        two = PDE('T', x=s, y=s)
+        key = 'xy'[axis]
+        two.add_advection(**{f'velocity_{key}': 0.7}, scheme='central')
+        two.add_flux(**{f'flux_{key}': lambda T: T**2}, scheme='central')
+        one = PDE('T', x=s)
+        one.add_advection(velocity=0.7, scheme='central')
+        one.add_flux(flux=lambda T: T**2, scheme='central')
+        r2  = PDESystem([two])._rhs(0.0, T.ravel()).reshape(15, 15)
+        r1  = PDESystem([one])._rhs(0.0, f)
+        assert np.allclose(r2 if axis == 0 else r2.T, r1[:, None], rtol=1e-12)
+
+
 class TestExpressions:
 
     def test_zero_flux(self):
@@ -174,7 +228,7 @@ def _systems():
 
 class TestSparsity:
 
-    @pytest.mark.parametrize('make, bc', _systems())
+    @pytest.mark.parametrize('make, bc', list(_systems()))
     def test_pattern_covers_jacobian(self, make, bc):
         system = make()
         for i, eq in enumerate(system.equations):

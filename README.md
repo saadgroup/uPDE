@@ -425,9 +425,9 @@ zero; `add_advection` and the operators `Dx`, `Dy` see a zero gradient. It takes
 Inside the obstacle the solution keeps its initial value, which has no effect outside:
 mask it when plotting, e.g. `np.where(mask, np.nan, sol.T[:, :, -1])`.
 
-In `add_term`, apply operators to the field itself: write `Dx(p)/rho`, not `Dx(p/rho)`.
-uPDE uses the obstacle of the field being differentiated, so `Dx(p)` in a momentum
-equation sees the walls of `p`.
+In `add_term`, apply operators to a field, not to an expression (see
+[Operator Reference](#operator-reference)). uPDE uses the obstacle of the field being
+differentiated, so `Dx(p)` in a momentum equation sees the walls of `p`.
 
 **Limitation:** curved obstacles are represented by a staircase, so the position of the
 wall is accurate to one grid spacing.
@@ -1206,8 +1206,18 @@ def my_rhs(Dx, Dy, **fields):
 > - `Dxx`, `Dyy`, `Div_flux_x`, `Div_flux_y` include the Neumann value, exactly like
 >   `add_diffusion`. A side with no BC is a zero-flux wall.
 > - Central `Dx`, `Dy` and `Div_x`, `Div_y` are one-sided at the walls.
-> - `Dxx` of an expression, such as `Dxx(T**2)`, is allowed at zero-flux walls. With a
->   nonzero Neumann value it raises an error; use `Div_flux_x(2*T, T)`.
+
+> **Rule:** put a field inside the operator, and everything else outside it or in the
+> coefficient argument. The field tells uPDE which boundary conditions and obstacles apply;
+> an expression such as `0.5*T` is just an array of numbers.
+
+```python
+0.5 * Dxx(T)          # yes          Dxx(0.5 * T)     # no
+Dx(p) / rho           # yes          Dx(p / rho)      # no
+Div_flux_x(2*T, T)    # yes          Dxx(T**2)        # no
+```
+
+`Dxx` of an expression raises an error if the field has a nonzero Neumann value.
 
 ---
 

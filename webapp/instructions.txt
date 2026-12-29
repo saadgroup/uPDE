@@ -254,6 +254,9 @@ WRONG: eq.add_diffusion(D=0.01)              # use diffusivity=
 WRONG: eq.add_source(lambda x, t, T: ...)    # must pass as keyword: expr=lambda...
 WRONG: eq.add_flux(lambda u: u**2)           # must pass as keyword: flux=lambda...
 WRONG: Dx(Dx(phi))                           # use Dxx(phi)
+WRONG: Dxx(0.5*T)                            # operators act on a FIELD: 0.5*Dxx(T)
+WRONG: Dx(p/rho)                             # Dx(p)/rho
+WRONG: Dxx(T**2)                             # Div_flux_x(2*T, T)
 WRONG: Dy(Dy(phi))                           # use Dyy(phi)
 WRONG: import uPDE                           # use: from upde import PDE, PDESystem
 WRONG: sol.get_field('T')                    # use: sol.T
