@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 (unreleased)
+## 1.2.0 (2026-12-28)
 
 ### Changed
 - `solve_steady()` always uses Newton. A linear problem takes one step.
