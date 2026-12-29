@@ -1566,10 +1566,11 @@ def _gmres_scaled(J, r, scale, slices):
             M = spla.LinearOperator(
                 (N, N), spla.spilu(A.tocsc(), fill_factor=10).solve)
         # maxiter counts restart cycles of 20 iterations each
+        # atol=0: old scipy otherwise also stops at an absolute residual of rtol
         try:
-            z, info = spla.gmres(A, b, M=M, rtol=_GMRES_RTOL, maxiter=25)
+            z, info = spla.gmres(A, b, M=M, rtol=_GMRES_RTOL, atol=0.0, maxiter=25)
         except TypeError:       # scipy < 1.12 calls rtol 'tol'
-            z, info = spla.gmres(A, b, M=M, tol=_GMRES_RTOL, maxiter=25)
+            z, info = spla.gmres(A, b, M=M, tol=_GMRES_RTOL, atol=0.0, maxiter=25)
     except (RuntimeError, ValueError, np.linalg.LinAlgError):
         return np.full(N, np.nan), label, False
     return scale * z, label, bool(info == 0 and np.all(np.isfinite(z)))

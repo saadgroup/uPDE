@@ -29,6 +29,7 @@ Tests
 """
 
 import numpy as np
+from scipy.integrate import trapezoid
 import pytest
 
 from upde import PDE, PDESystem, PDESteadySolution
@@ -215,7 +216,7 @@ class TestSteadyPhysics:
         def grad_right(f):
             return (3*f[-1] - 4*f[-2] + f[-3]) / (2*dx)
 
-        total_rxn = np.trapezoid(k * sol.cA * sol.cB, x)
+        total_rxn = trapezoid(k * sol.cA * sol.cB, x)
 
         for name, field in [('cA', sol.cA), ('cB', sol.cB)]:
             lhs = abs(grad_right(field) - grad_left(field))
