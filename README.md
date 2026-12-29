@@ -1200,10 +1200,14 @@ def my_rhs(Dx, Dy, **fields):
 
 > **Rule:** never nest operators — use `Dxx(phi)` not `Dx(Dx(phi))`.
 
-> **Boundaries:** operators use the boundary conditions of the equation they are called
-> in. `Div_flux_x`/`Div_flux_y` treat Neumann and unset walls exactly like
-> `add_diffusion`, so the two can be mixed freely. `Dx`, `Dy`, `Dxx`, `Dyy` use a
-> zero-gradient ghost at Neumann and unset walls, consistently with each other.
+> **Boundaries:** operators use the boundary conditions of the field they are applied to,
+> whichever equation they appear in: `Dx(p)` in a momentum equation uses the BCs of `p`.
+>
+> - `Dxx`, `Dyy`, `Div_flux_x`, `Div_flux_y` include the Neumann value, exactly like
+>   `add_diffusion`. A side with no BC is a zero-flux wall.
+> - Central `Dx`, `Dy` and `Div_x`, `Div_y` are one-sided at the walls.
+> - `Dxx` of an expression, such as `Dxx(T**2)`, is allowed at zero-flux walls. With a
+>   nonzero Neumann value it raises an error; use `Div_flux_x(2*T, T)`.
 
 ---
 

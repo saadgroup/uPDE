@@ -200,228 +200,142 @@ def _callable_field_refs(fn):
 # Differential operators — BC-aware, injected into add_term callables
 # ---------------------------------------------------------------------------
 
-def _build_operators(eq, fields_nd, bct, t=0.0, solids=None):
+def _build_operators(eq, fields_nd, t=0.0, equations=None):
     """
     Build BC-aware differential operators for use inside add_term callables.
 
     Returns a dict with keys:
-      Dx, Dy       — first derivative, central differences
+      Dx, Dy       — first derivative, central differences (or upwind)
       Dxx, Dyy     — second derivative, central differences
                      Use these instead of Dx(Dx(phi)) — nesting Dx is wrong
                      because the intermediate array has no BC information.
       Div_x, Div_y — central flux divergence -d(c*phi)/d{x,y}
+      Div_flux_x/y — d(k*dphi/dx)/dx, as in add_diffusion
 
     phi / c may each be:
       - ndarray of shape (nx,) or (nx,ny)
       - a string field name  (looked up in fields_nd at eval time)
       - a scalar             (broadcast to grid shape)
 
-    solids : dict {field_name: bool array | None} -- zero-flux obstacles.
-    The obstacle of the field being differentiated applies, whichever
-    equation the term is in: Dx(p) in a momentum equation sees the walls
-    of p.  For an expression such as Dx(T**2), which is not itself a field,
-    the obstacle of the equation's own field applies.
-    """
-    solids = solids or {}
+    Boundaries and obstacles are those of the field being differentiated,
+    whichever equation the term is in: Dx(p) in a momentum equation uses the
+    BCs of p.  An expression such as Dx(T**2) is not itself a field, so the
+    BCs and obstacles of eq.field are used.
 
-    def _solid_of(phi):
+    equations : dict {field_name: PDE} of the system (default: eq alone).
+    """
+    equations = equations or {eq.field: eq}
+    cache     = {}
+
+    def _owner(phi):
+        """The PDE whose field phi is, or None for an expression."""
         if isinstance(phi, str):
-            return solids.get(phi)
+            return equations.get(phi)
         for name, arr in fields_nd.items():
             if arr is phi:
-                return solids.get(name)
-        return solids.get(eq.field)
+                return equations.get(name)
+        return None
+
+    def _bcs(owner, axis):
+        """(solid mask, periodic?, edge BCs) of a field along axis."""
+        key = (owner.field, axis)
+        if key not in cache:
+            edges = owner._edge_bcs(axis, t)
+            cache[key] = (owner._solid_mask(),
+                          'periodic' if edges is None else 'none', edges)
+        return cache[key]
 
     def _resolve(phi):
         if isinstance(phi, str):
             return fields_nd[phi]
+        shape = (eq.nx, eq.ny) if eq.is_2d else (eq.nx,)
         if np.isscalar(phi):
-            shape = (eq.nx, eq.ny) if eq.is_2d else (eq.nx,)
             return np.full(shape, float(phi))
-        return phi
+        return phi if eq.is_2d else phi.reshape(-1)
 
-    def _bc_val(normal, t=0.0):
-        """Get prescribed BC value for a given normal direction, or 0."""
-        for bc in eq._bcs:
-            if bc.normal == normal and bc.kind == 'dirichlet':
-                return bc.get_value(t)
-        return 0.0
+    def _first(phi, axis, d, scheme, c):
+        owner = _owner(phi)
+        solid, per, edges = _bcs(owner or eq, axis)
+        phi = _resolve(phi)
+        if scheme == 'central':
+            l, r = _derivative_neighbors(phi, axis, solid, per)
+            return (r - l) / (2.0 * d)
+        if scheme == 'upwind':
+            if c is None:
+                raise ValueError(f"D{'xy'[axis]}(..., scheme='upwind') requires c=velocity")
+            l, r = _upwind_neighbors(phi, axis, d, solid, per, edges,
+                                     known=owner is not None)
+            return np.where(_resolve(c) >= 0, (phi - l) / d, (r - phi) / d)
+        raise ValueError(f"scheme must be 'central' or 'upwind'; got '{scheme}'")
+
+    def _second(phi, axis, d):
+        owner = _owner(phi)
+        solid, per, edges = _bcs(owner or eq, axis)
+        if owner is None and edges is not None and any(
+                np.any(neu & (g != 0.0)) for neu, _, g in edges):
+            name = 'Dxx' if axis == 0 else 'Dyy'
+            raise ValueError(
+                f"{name} of an expression cannot use the nonzero Neumann value of "
+                f"'{eq.field}'. Apply it to the field itself, e.g. k*{name}({eq.field}), "
+                f"or use Div_flux_{'xy'[axis]}(k, {eq.field}).")
+        return _second_derivative(_resolve(phi), axis, d, solid, per, edges)
+
+    def _div(c, phi, axis, d):
+        solid, per, _ = _bcs(_owner(phi) or eq, axis)
+        f    = _resolve(c) * _resolve(phi)
+        l, r = _neighbors(f, axis, per)
+        l, r = _wall_fluxes(l, f, r, solid, axis, per, per)
+        if per != 'periodic':
+            _extrapolate_edges(f, l, r, axis)
+        return -(r - l) / (2.0 * d)
+
+    def _div_flux(k, phi, axis, d):
+        owner = _owner(phi) or eq
+        phi, k, solid = _resolve(phi), _resolve(k), owner._solid_mask()
+        if eq.is_2d:
+            bct, gn = owner._bc_types_2d(), owner._neumann_g_2d(t)
+            lo, hi  = ('x-', 'x+') if axis == 0 else ('y-', 'y+')
+            return _diffuse_2d(phi, k, d, axis, bct[lo], bct[hi], gn[lo], gn[hi], solid)
+        return _diffuse_1d(phi, k, d, *owner._bc_1d(t), solid)
+
+    def Dx(phi, scheme='central', c=None):
+        """∂phi/∂x. scheme='central' (default) or 'upwind' (requires c)."""
+        return _first(phi, 0, eq.dx, scheme, c)
+
+    def Dxx(phi):
+        return _second(phi, 0, eq.dx)
+
+    def Div_x(c, phi):
+        """-d(c*phi)/dx, central differences."""
+        return _div(c, phi, 0, eq.dx)
+
+    def Div_flux_x(k, phi):
+        return _div_flux(k, phi, 0, eq.dx)
 
     if eq.is_2d:
-        dx, dy = eq.dx, eq.dy
-        gn     = eq._neumann_g_2d(t)
-
-        def Dx(phi, scheme='central', c=None):
-            """∂phi/∂x. scheme='central' (default) or 'upwind' (requires c)."""
-            solid = _solid_of(phi)
-            phi = _resolve(phi)
-            n   = phi.shape[0]
-            phi_ext = _ghost_pad(phi, axis=0, bc_lo=bct['x-'], bc_hi=bct['x+'])
-            phi_c = np.take(phi_ext, range(1, n+1), axis=0)
-            phi_r = np.take(phi_ext, range(2, n+2), axis=0)
-            phi_l = np.take(phi_ext, range(0, n),   axis=0)
-            phi_l, phi_r = _wall_values(phi_l, phi_c, phi_r, solid, 0,
-                                        bct['x-'], bct['x+'])
-            if scheme == 'central':
-                return (phi_r - phi_l) / (2.0 * dx)
-            elif scheme == 'upwind':
-                if c is None:
-                    raise ValueError("Dx(..., scheme='upwind') requires c=velocity")
-                c = _resolve(c)
-                return np.where(c >= 0, (phi_c - phi_l) / dx,
-                                        (phi_r - phi_c) / dx)
-            else:
-                raise ValueError(f"scheme must be 'central' or 'upwind'; got '{scheme}'")
-
         def Dy(phi, scheme='central', c=None):
             """∂phi/∂y. scheme='central' (default) or 'upwind' (requires c)."""
-            solid = _solid_of(phi)
-            phi = _resolve(phi)
-            n   = phi.shape[1]
-            phi_ext = _ghost_pad(phi, axis=1, bc_lo=bct['y-'], bc_hi=bct['y+'])
-            phi_c = np.take(phi_ext, range(1, n+1), axis=1)
-            phi_r = np.take(phi_ext, range(2, n+2), axis=1)
-            phi_l = np.take(phi_ext, range(0, n),   axis=1)
-            phi_l, phi_r = _wall_values(phi_l, phi_c, phi_r, solid, 1,
-                                        bct['y-'], bct['y+'])
-            if scheme == 'central':
-                return (phi_r - phi_l) / (2.0 * dy)
-            elif scheme == 'upwind':
-                if c is None:
-                    raise ValueError("Dy(..., scheme='upwind') requires c=velocity")
-                c = _resolve(c)
-                return np.where(c >= 0, (phi_c - phi_l) / dy,
-                                        (phi_r - phi_c) / dy)
-            else:
-                raise ValueError(f"scheme must be 'central' or 'upwind'; got '{scheme}'")
-
-        def Dxx(phi):
-            solid  = _solid_of(phi)
-            phi    = _resolve(phi)
-            n      = phi.shape[0]
-            padded = _ghost_pad_dirichlet(phi, axis=0,
-                         bc_lo=bct['x-'], bc_hi=bct['x+'],
-                         val_lo=_bc_val('x-'), val_hi=_bc_val('x+'))
-            r = np.take(padded, range(2, n+2), axis=0)
-            c = np.take(padded, range(1, n+1), axis=0)
-            l = np.take(padded, range(0, n),   axis=0)
-            l, r = _wall_values(l, c, r, solid, 0, bct['x-'], bct['x+'])
-            return (r - 2*c + l) / dx**2
+            return _first(phi, 1, eq.dy, scheme, c)
 
         def Dyy(phi):
-            solid  = _solid_of(phi)
-            phi    = _resolve(phi)
-            n      = phi.shape[1]
-            padded = _ghost_pad_dirichlet(phi, axis=1,
-                         bc_lo=bct['y-'], bc_hi=bct['y+'],
-                         val_lo=_bc_val('y-'), val_hi=_bc_val('y+'))
-            r = np.take(padded, range(2, n+2), axis=1)
-            c = np.take(padded, range(1, n+1), axis=1)
-            l = np.take(padded, range(0, n),   axis=1)
-            l, r = _wall_values(l, c, r, solid, 1, bct['y-'], bct['y+'])
-            return (r - 2*c + l) / dy**2
-
-        def Div_x(c, phi):
-            """-d(c*phi)/dx, central differences."""
-            cp  = _resolve(c) * _resolve(phi)
-            n   = cp.shape[0]
-            ext = _ghost_pad(cp, axis=0, bc_lo=bct['x-'], bc_hi=bct['x+'])
-            r   = np.take(ext, range(2, n+2), axis=0)
-            l   = np.take(ext, range(0, n),   axis=0)
-            l, r = _wall_fluxes(l, cp, r, _solid_of(phi), 0,
-                                bct['x-'], bct['x+'])
-            return -(r - l) / (2.0 * dx)
+            return _second(phi, 1, eq.dy)
 
         def Div_y(c, phi):
             """-d(c*phi)/dy, central differences."""
-            cp  = _resolve(c) * _resolve(phi)
-            n   = cp.shape[1]
-            ext = _ghost_pad(cp, axis=1, bc_lo=bct['y-'], bc_hi=bct['y+'])
-            r   = np.take(ext, range(2, n+2), axis=1)
-            l   = np.take(ext, range(0, n),   axis=1)
-            l, r = _wall_fluxes(l, cp, r, _solid_of(phi), 1,
-                                bct['y-'], bct['y+'])
-            return -(r - l) / (2.0 * dy)
-
-        def Div_flux_x(k, phi):
-            return _diffuse_2d(_resolve(phi), _resolve(k), dx, axis=0,
-                               bc_lo=bct['x-'], bc_hi=bct['x+'],
-                               g_lo=gn['x-'], g_hi=gn['x+'],
-                               solid=_solid_of(phi))
+            return _div(c, phi, 1, eq.dy)
 
         def Div_flux_y(k, phi):
-            return _diffuse_2d(_resolve(phi), _resolve(k), dy, axis=1,
-                               bc_lo=bct['y-'], bc_hi=bct['y+'],
-                               g_lo=gn['y-'], g_hi=gn['y+'],
-                               solid=_solid_of(phi))
-
+            return _div_flux(k, phi, 1, eq.dy)
     else:
-        dx    = eq.dx
-        bc_lo = 'periodic' if any(bc.kind == 'periodic' for bc in eq._bcs) \
-                else 'none'
-        bc_hi = bc_lo
-        # get Dirichlet values for 1D
-        val_lo = next((bc.get_value(0) for bc in eq._bcs
-                       if bc.kind == 'dirichlet' and bc.mask[0]),  0.0)
-        val_hi = next((bc.get_value(0) for bc in eq._bcs
-                       if bc.kind == 'dirichlet' and bc.mask[-1]), 0.0)
-        bc_lo_d = 'dirichlet' if any(
-            bc.kind == 'dirichlet' and bc.mask[0]  for bc in eq._bcs) else bc_lo
-        bc_hi_d = 'dirichlet' if any(
-            bc.kind == 'dirichlet' and bc.mask[-1] for bc in eq._bcs) else bc_hi
-
-        def Dx(phi, scheme='central', c=None):
-            """∂phi/∂x. scheme='central' (default) or 'upwind' (requires c)."""
-            solid = _solid_of(phi)
-            phi = _resolve(phi).reshape(-1)
-            p   = _ghost_pad(phi, 0, bc_lo, bc_hi)
-            l, r = _wall_values(p[:-2], phi, p[2:], solid, 0, bc_lo, bc_hi)
-            if scheme == 'central':
-                return (r - l) / (2.0 * dx)
-            elif scheme == 'upwind':
-                if c is None:
-                    raise ValueError("Dx(..., scheme='upwind') requires c=velocity")
-                c = _resolve(c).reshape(-1)
-                return np.where(c >= 0, (phi - l) / dx,
-                                        (r - phi) / dx)
-            else:
-                raise ValueError(f"scheme must be 'central' or 'upwind'; got '{scheme}'")
-
-        def Dy(phi, scheme='central', c=None):
-            raise NotImplementedError("Dy is not defined for 1D problems.")
-
-        def Dxx(phi):
-            p = _ghost_pad_dirichlet(_resolve(phi).reshape(-1), 0,
-                                     bc_lo_d, bc_hi_d, val_lo, val_hi)
-            c    = p[1:-1]
-            l, r = _wall_values(p[:-2], c, p[2:], _solid_of(phi), 0, bc_lo, bc_hi)
-            return (r - 2*c + l) / dx**2
-
-        def Dyy(phi):
-            raise NotImplementedError("Dyy is not defined for 1D problems.")
-
-        def Div_x(c, phi):
-            """-d(c*phi)/dx, central differences."""
-            cp = _resolve(c) * _resolve(phi)
-            p  = _ghost_pad(cp, 0, bc_lo, bc_hi)
-            l, r = _wall_fluxes(p[:-2], cp, p[2:], _solid_of(phi), 0, bc_lo, bc_hi)
-            return -(r - l) / (2.0 * dx)
-
-        def Div_y(c, phi):
-            raise NotImplementedError("Div_y is not defined for 1D problems.")
-
-        def Div_flux_x(k, phi):
-            lo, hi = eq._bc_1d(t)
-            return _diffuse_1d(_resolve(phi), _resolve(k), dx, lo, hi,
-                               solid=_solid_of(phi))
-
-        def Div_flux_y(k, phi):
-            raise NotImplementedError("Div_flux_y is not defined for 1D problems.")
+        def _undefined(name):
+            def op(*args, **kwargs):
+                raise NotImplementedError(f"{name} is not defined for 1D problems.")
+            return op
+        Dy, Dyy, Div_y, Div_flux_y = map(_undefined, ('Dy', 'Dyy', 'Div_y', 'Div_flux_y'))
 
     return {'Dx': Dx, 'Dy': Dy, 'Dxx': Dxx, 'Dyy': Dyy,
             'Div_x': Div_x, 'Div_y': Div_y,
             'Div_flux_x': Div_flux_x, 'Div_flux_y': Div_flux_y}
-
 
 
 # ---------------------------------------------------------------------------
@@ -1183,6 +1097,15 @@ class PDE:
     # Introspection (used by PDESystem for validation)
     # ------------------------------------------------------------------
 
+    def _takes_all_fields(self):
+        """True if any registered callable declares **kwargs."""
+        fns = [f for terms in (self._advection, self._diffusion, self._sources)
+               for term in terms for f in term.values() if callable(f)
+               and not hasattr(f, '_field_ref_name')] + self._generic_terms
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD
+                   for f in fns if getattr(f, '__name__', '') not in ('_const', '_arr')
+                   for p in inspect.signature(f).parameters.values())
+
     def field_refs(self):
         """Return all field names referenced by any callable in this equation."""
         refs = set()
@@ -1386,6 +1309,39 @@ class PDE:
             g[normal][edge] = val
         return g
 
+    def _edge_bcs(self, axis, t):
+        """
+        BCs at the low and high ends of `axis`, for the add_term operators.
+
+        Returns None if periodic, else ((neu, dir, g), (neu, dir, g)) where
+        neu / dir are bool arrays along the edge marking Neumann / Dirichlet
+        nodes and g is the outward normal derivative.  A node with neither
+        has no BC.
+        """
+        if not self.is_2d:
+            ends = self._bc_1d(t)
+            if ends[0][0] == 'periodic':
+                return None
+            return tuple((np.array(kind == 'neumann'), np.array(kind == 'dirichlet'),
+                          np.array(float(g))) for kind, g in ends)
+        sides = ('x-', 'x+') if axis == 0 else ('y-', 'y+')
+        if self._bc_types_2d()[sides[0]] == 'periodic':
+            return None
+        g, out = self._neumann_g_2d(t), []
+        for side in sides:
+            at  = {'x-': (0,), 'x+': (-1,), 'y-': (slice(None), 0),
+                   'y+': (slice(None), -1)}[side]
+            neu = np.zeros(g[side].shape, dtype=bool)
+            fix = neu.copy()
+            for bc in self._bcs:
+                if bc.kind not in ('neumann', 'dirichlet') or bc.normal not in (side, None):
+                    continue
+                edge = bc.mask[at]
+                neu[edge] = bc.kind == 'neumann'
+                fix[edge] = bc.kind == 'dirichlet'
+            out.append((neu, fix, g[side]))
+        return tuple(out)
+
     def _bc_types_2d(self):
         """
         Return the BC kind for each of the four 2D edges.
@@ -1448,6 +1404,9 @@ def _build_sparsity(equations):
 
     blocks = [[None] * n_eq for _ in range(n_eq)]
 
+    # Dxx at a Dirichlet edge reads one node further into the domain
+    wide_edges = any(eq._generic_terms for eq in equations)
+
     for i, eq in enumerate(equations):
         ni = eq.n_total
 
@@ -1479,6 +1438,10 @@ def _build_sparsity(equations):
                     else:
                         m = (j2 >= 0) & (j2 < ny)
                         rows.append(K[m]); cols.append(II[m] * ny + j2[m])
+            if wide_edges and nx > 2 and ny > 2:
+                for at, step in ((II == 0, 2*ny), (II == nx-1, -2*ny),
+                                 (JJ == 0, 2),    (JJ == ny-1, -2)):
+                    rows.append(K[at]); cols.append(K[at] + step)
             r = np.concatenate(rows); c = np.concatenate(cols)
             S = _sp.csr_matrix(
                 (np.ones(len(r), dtype=np.float64), (r, c)), shape=(ni, ni)
@@ -1501,6 +1464,8 @@ def _build_sparsity(equations):
                     else:
                         m = (j >= 0) & (j < ni)
                         rows.append(k[m]); cols.append(j[m])
+            if wide_edges and ni > 2:
+                rows.append(np.array([0, ni-1])); cols.append(np.array([2, ni-3]))
             r = np.concatenate(rows); c = np.concatenate(cols)
             S = _sp.csr_matrix(
                 (np.ones(len(r), dtype=np.float64), (r, c)), shape=(ni, ni)
@@ -1513,7 +1478,8 @@ def _build_sparsity(equations):
     # couple only nearest neighbours — identical sparsity to the diagonal block)
     field_index = {eq.field: idx for idx, eq in enumerate(equations)}
     for i, eq in enumerate(equations):
-        refs = eq.field_refs() - {eq.field}
+        # a callable with **fields may read any field
+        refs = (set(field_index) if eq._takes_all_fields() else eq.field_refs()) - {eq.field}
         for ref in refs:
             j = field_index.get(ref)
             if j is not None and blocks[i][j] is None:
@@ -2235,8 +2201,8 @@ class PDESystem:
 
             # --- Generic add_term callables ---
             if eq._generic_terms:
-                ops = _build_operators(eq, fields_nd, bct if eq.is_2d else {},
-                                       t=t, solids=solids)
+                ops = _build_operators(eq, fields_nd, t=t, equations={
+                    e.field: e for e in self.equations})
                 for fn in eq._generic_terms:
                     sig    = inspect.signature(fn)
                     params = sig.parameters
@@ -2408,40 +2374,85 @@ def _mirror_ghosts(arr, axis, bc_lo, bc_hi, d=1.0, g_lo=0.0, g_hi=0.0):
     return lo, hi
 
 
-def _ghost_pad_dirichlet(arr, axis, bc_lo, bc_hi, val_lo=0.0, val_hi=0.0):
+def _neighbors(arr, axis, per):
+    """Low- and high-side neighbours of every node, as writable arrays."""
+    ext = _ghost_pad(arr, axis, per, per)
+    n   = arr.shape[axis]
+    return (ext[_axis_slice(arr.ndim, axis, 0, n)].copy(),
+            ext[_axis_slice(arr.ndim, axis, 2, n + 2)].copy())
+
+
+def _edge_nodes(c, l, r, axis):
     """
-    Ghost-cell padding with proper Dirichlet ghost values.
-
-    For Dirichlet boundaries, the ghost is set so that the average of
-    ghost and boundary equals the prescribed value:
-        ghost = 2*value - boundary_node
-    This gives correct second-derivative stencils at Dirichlet walls.
-
-    Used by Dxx/Dyy operators in add_term callables.
-
-    Neumann / none edges use a replicated (zero-gradient) ghost.  This is
-    deliberately NOT the mirror ghost used by add_diffusion: add_term
-    callables mix Dxx with first-derivative operators (Dx, Dy), which also
-    use replicated ghosts, and the two must stay consistent at the boundary
-    node (e.g. the viscous/pressure balance at a NavierStokes2D outlet).
+    For the low then the high end of `axis`: (index, inner), where
+    `index` selects the edge nodes and `inner` is their neighbour value.
     """
-    if bc_lo == 'periodic':
-        lo = np.take(arr, [-1], axis=axis)
-    elif bc_lo == 'dirichlet':
-        bnd = np.take(arr, [0], axis=axis)
-        lo  = 2.0 * val_lo - bnd
-    else:
-        lo = np.take(arr, [0], axis=axis)   # zero-gradient (Neumann/none)
+    n = c.shape[axis]
+    lo, hi = _axis_slice(c.ndim, axis, 0, 1), _axis_slice(c.ndim, axis, n - 1, n)
+    return (lo, r[lo]), (hi, l[hi])
 
-    if bc_hi == 'periodic':
-        hi = np.take(arr, [0], axis=axis)
-    elif bc_hi == 'dirichlet':
-        bnd = np.take(arr, [-1], axis=axis)
-        hi  = 2.0 * val_hi - bnd
-    else:
-        hi = np.take(arr, [-1], axis=axis)
 
-    return np.concatenate([lo, arr, hi], axis=axis)
+def _extrapolate_edges(c, l, r, axis):
+    """
+    Linear ghost  2*c_0 - c_1: the central difference becomes one-sided.
+    With interior central differences this closure keeps the sum over the
+    domain telescoping, and second-order accuracy overall.
+    """
+    for (ix, inner), ghost in zip(_edge_nodes(c, l, r, axis), (l, r)):
+        ghost[ix] = 2.0 * c[ix] - inner
+
+
+def _derivative_neighbors(c, axis, solid, per):
+    """
+    Neighbour values for a central first derivative, one-sided at every
+    non-periodic edge.  Imposing the Neumann value there instead would
+    freeze an outlet node in the absence of diffusion.
+    """
+    l, r = _neighbors(c, axis, per)
+    l, r = _wall_values(l, c, r, solid, axis, per, per)
+    if per != 'periodic':
+        _extrapolate_edges(c, l, r, axis)
+    return l, r
+
+
+def _upwind_neighbors(c, axis, d, solid, per, edges, known=True):
+    """
+    Neighbour values for a one-sided (upwind) first derivative.  The ghost is
+    read only where the flow enters: it gives the derivative g at a Neumann
+    edge, the interior slope at a Dirichlet edge, and zero with no BC.
+    """
+    l, r = _neighbors(c, axis, per)
+    l, r = _wall_values(l, c, r, solid, axis, per, per)
+    if edges is not None and known:
+        ends = _edge_nodes(c, l, r, axis)
+        for (ix, inner), ghost, (neu, fix, g) in zip(ends, (l, r), edges):
+            neu, fix, g = (np.expand_dims(a, axis) for a in (neu, fix, g))
+            ghost[ix] = np.where(neu, c[ix] + d * g,
+                                 np.where(fix, 2.0 * c[ix] - inner, c[ix]))
+    return l, r
+
+
+def _second_derivative(c, axis, d, solid, per, edges):
+    """
+    Central second derivative.  Neumann edges, and edges with no BC (g = 0),
+    use the mirror ghost  c_1 + 2*d*g, as add_diffusion does.  At a Dirichlet
+    edge, whose value only other equations can read, it takes the value of
+    the next node.
+    """
+    l, r = _neighbors(c, axis, per)
+    l, r = _wall_values(l, c, r, solid, axis, per, per)
+    if edges is None:
+        return (r - 2.0 * c + l) / d**2
+    ends = _edge_nodes(c, l, r, axis)
+    for (ix, inner), ghost, (neu, _, g) in zip(ends, (l, r), edges):
+        ghost[ix] = inner + 2.0 * d * np.expand_dims(np.where(neu, g, 0.0), axis)
+    out = (r - 2.0 * c + l) / d**2
+    n   = c.shape[axis]
+    for (ix, _), k, (_, fix, _) in zip(ends, (1, n - 2), edges):
+        nxt  = _axis_slice(c.ndim, axis, k, k + 1)
+        near = out[nxt] if solid is None else np.where(solid[nxt], 0.0, out[nxt])
+        out[ix] = np.where(np.expand_dims(fix, axis), near, out[ix])
+    return out
 
 
 def _upwind_2d(phi, c, d, axis, bc_lo='none', bc_hi='none'):

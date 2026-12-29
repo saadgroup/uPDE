@@ -14,8 +14,8 @@ Covers
   flux balance  — d/dt int T = D * sum of boundary fluxes, incl. partial
                   (mask=) Neumann walls
   sources       — act at Neumann boundary nodes
-  add_term      — Div_flux_x/y match add_diffusion (Dxx/Dyy keep their
-                  replicated-ghost convention, consistent with Dx/Dy)
+  add_term      — Div_flux_x/y match add_diffusion (Dxx/Dyy: see
+                  test_operator_boundaries.py)
 """
 
 import numpy as np
