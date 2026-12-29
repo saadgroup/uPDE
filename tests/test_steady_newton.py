@@ -13,6 +13,7 @@ Covers
   failure  — no steady state, or too few iterations, gives success=False
 """
 
+import inspect
 import sys
 import warnings
 
@@ -100,8 +101,14 @@ class TestSelection:
 
     def test_method_argument_is_an_error(self):
         for obj in (_layer(51), PDESystem([_layer(51)])):
-            with pytest.raises(TypeError, match='always uses Newton'):
+            with pytest.raises(TypeError, match='method'):
                 obj.solve_steady(method='auto')
+
+    def test_documented_signature(self):
+        for cls in (PDE, PDESystem):
+            sig = inspect.signature(cls.solve_steady).parameters
+            assert {k: p.default for k, p in sig.items() if k != 'self'} == {
+                'guess': None, 'tol': 1e-8, 'iterative': False, 'maxiter': 50}
 
     def test_unknown_argument_is_an_error(self):
         for obj in (_layer(51), PDESystem([_layer(51)])):

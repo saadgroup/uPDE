@@ -24,9 +24,10 @@
 
 # Last modified: 2026-03-24 14:51 UTC
 """
-pde_solver.py
-=============
-A 1D and 2D PDE solver built on top of scipy's solve_ivp (method of lines).
+upde.py
+=======
+A 1D and 2D PDE solver: scipy's solve_ivp for transient problems (method of
+lines) and a sparse Newton solver for steady ones.
 
 Design
 ------
@@ -46,6 +47,10 @@ Dimensionality
     1D : (nx, nt)
     2D : (nx, ny, nt)   — spatial indices first, time last
 
+  PDESteadySolution fields:
+    1D : (nx,)
+    2D : (nx, ny)
+
 Coefficient / expr callables
 -----------------------------
   1D : f(x, **fields)           — x is 1D array (nx,)
@@ -56,7 +61,7 @@ Coefficient / expr callables
 Example — 2D heat equation
 ---------------------------
     import numpy as np
-    from pde_solver import PDE, PDESystem
+    from upde import PDE, PDESystem
 
     x = np.linspace(0, 1, 64)
     y = np.linspace(0, 1, 64)
@@ -72,6 +77,9 @@ Example — 2D heat equation
     sol = PDESystem([eq]).solve(t_span=(0, 1), method='RK45')
     # sol.T  ->  shape (64, 64, nt)
     # sol.T[:, :, -1]  ->  final 2D field
+
+    steady = PDESystem([eq]).solve_steady()
+    # steady.T  ->  shape (64, 64)
 
 Example — 1D coupled reaction-diffusion
 -----------------------------------------
@@ -1193,8 +1201,7 @@ class PDE:
             )
         return PDESystem([self]).solve(t_span, **kwargs)
 
-    def solve_steady(self, guess=None, tol=1e-8, iterative=False, maxiter=50,
-                     **kwargs):
+    def solve_steady(self, guess=None, *, tol=1e-8, iterative=False, maxiter=50):
         """
         Solve for the steady state, RHS(phi) = 0, by Newton's method.
         A linear problem takes one Newton step.
@@ -1234,7 +1241,6 @@ class PDE:
         eq.set_bc(side='right', kind='dirichlet', value=0.0)
         sol = eq.solve_steady()   # sol.T  shape (nx,)
         """
-        _check_steady_kwargs(kwargs)
         external_refs = self.field_refs() - {self.field}
         if external_refs:
             raise ValueError(
@@ -1478,17 +1484,6 @@ def _build_sparsity(equations):
                 blocks[i][j] = _sp.csr_matrix((N_per[i], N_per[j]))
 
     return sp_bmat(blocks, format='csr')
-
-
-def _check_steady_kwargs(kwargs):
-    """Reject unknown arguments; explain the removal of method=."""
-    if 'method' in kwargs:
-        raise TypeError(
-            "solve_steady() no longer takes 'method'. It always uses Newton, "
-            "which solves a linear problem in one step. Remove the argument.")
-    if kwargs:
-        raise TypeError(
-            f"solve_steady() got unexpected argument(s) {sorted(kwargs)}")
 
 
 def _color_columns(sparsity):
@@ -1884,7 +1879,7 @@ class PDESystem:
         )
         return PDEUnsteadySolution(ivp, self.equations)
 
-    def solve_steady(self, guess=None, tol=1e-8, iterative=False, maxiter=50, **kwargs):
+    def solve_steady(self, guess=None, *, tol=1e-8, iterative=False, maxiter=50):
         """
         Solve the coupled steady-state system RHS(phi_1, phi_2, ...) = 0 by
         Newton's method.  A linear problem takes one Newton step.
@@ -1926,7 +1921,6 @@ class PDESystem:
             guess={'cA': np.ones(nx)*5, 'cB': np.ones(nx)*5}
         )
         """
-        _check_steady_kwargs(kwargs)
         guess = dict(guess) if guess is not None else {}
 
         # Build flat initial guess vector

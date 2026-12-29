@@ -93,6 +93,14 @@ pip install -e .
 |---------|---------|---------|
 | cantera | ≥ 3.0   | `FlameletTable.from_cantera()` — 1-D counterflow flame |
 
+**Optional — for steady solves on large 2D grids:**
+
+| Package | Version | Purpose |
+|---------|---------|---------|
+| pyamg | ≥ 4.2   | Multigrid preconditioner for `solve_steady(iterative=True)` |
+
+Install either with `pip install "upde[cantera]"` or `pip install "upde[amg]"`.
+
 Cantera is only needed to *generate* a flamelet table. Once saved with
 `table.save('ch4_air.npz')`, the table can be reloaded with
 `FlameletTable.from_file()` on any machine without Cantera installed.
@@ -409,6 +417,9 @@ $\partial\phi/\partial n = 0$ but does not enforce it exactly on curved boundari
 
 ### Choosing a Solver
 
+These are the time integrators for `solve()`. `solve_steady()` has no `method`; see
+[Steady-State Problems](#steady-state-problems).
+
 | Method | Type | Best for |
 |--------|------|----------|
 | `'RK45'` | Explicit | Advection-dominated, 1D diffusion, default |
@@ -501,6 +512,8 @@ a scalar or array for `PDE.solve_steady`, or a dict `{field: scalar | array}` fo
 
 ```python
 sol = PDESystem([eqA, eqB]).solve_steady(guess={'cA': 1.0, 'cB': 1.0})
+sol = eq.solve_steady(guess=0.5, tol=1e-10, maxiter=100)   # tighter Newton
+sol = eq.solve_steady(iterative=True)                      # GMRES, large 2D grids
 ```
 
 The solver is a sparse Newton iteration, with the Jacobian built by coloured finite
@@ -523,7 +536,8 @@ Check `sol.success`, and `sol.message` for the reason. `sol.residual`
 ($\max|\mathrm{RHS}(\phi)|$) has the units of the RHS and its roundoff floor grows as
 $D\phi/\Delta x^2$, so do not compare it with a fixed number.
 
-A steady state must exist for the problem as posed: for example, pure diffusion with Neumann conditions on every boundary has no unique steady solution.
+A steady state must exist for the problem as posed: for example, pure diffusion with
+Neumann conditions on every boundary has no unique steady solution.
 
 ---
 
@@ -1067,11 +1081,11 @@ PDE(field, x, y=None)
 | `add_flux(flux=, scheme=)` | 1D conservation law $-\partial_x F(\phi)$, wave speed inferred |
 | `add_flux(flux_x=, flux_y=, scheme=)` | 2D conservation law |
 | `add_term(fn)` | Generic operator term — see [Operator Reference](#operator-reference) |
-| `set_bc(kind, side=, mask=, value=)` | Domain boundary condition |
-| `set_interior_bc(mask, kind, value=)` | Interior obstacle BC |
+| `set_bc(kind, side=None, mask=None, value=None)` | Domain boundary condition |
+| `set_interior_bc(mask, kind='dirichlet', value=None)` | Interior obstacle BC |
 | `set_ic(ic)` | Initial condition: scalar, array, or callable |
-| `solve(t_span, **kwargs)` | Solve directly (uncoupled equations only) |
-| `solve_steady(guess=None, tol=1e-8, iterative=False, maxiter=50)` | Steady state directly (uncoupled equations only) |
+| `solve(t_span, **kwargs)` | Integrate in time (uncoupled equations only); same options as `PDESystem.solve` |
+| `solve_steady(guess=None, tol=1e-8, iterative=False, maxiter=50)` | Solve for the steady state (uncoupled equations only); options below |
 
 ---
 
@@ -1090,6 +1104,18 @@ sol = PDESystem([eq1, eq2, ...]).solve_steady(guess=None, tol=1e-8, iterative=Fa
 
 Validates all field references at construction time.
 For `solve`, `**kwargs` are forwarded to `scipy.integrate.solve_ivp`.
+
+`solve_steady` takes the same options on `PDE` and `PDESystem`. All except `guess` are
+keyword-only:
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `guess` | `None` (zeros) | Starting point. `PDE`: scalar or array. `PDESystem`: dict `{field: scalar \| array}` |
+| `tol` | `1e-8` | Relative tolerance on the Newton correction to each field |
+| `iterative` | `False` | `False`: direct sparse solve per Newton step. `True`: preconditioned GMRES, for large 2D grids |
+| `maxiter` | `50` | Maximum Newton iterations |
+
+There is no `method` argument: linear and nonlinear problems use the same solver.
 See [Steady-State Problems](#steady-state-problems).
 
 ---
@@ -1185,6 +1211,15 @@ conditions before each stencil application.
 - Switch to `method='BDF'` for diffusion-dominated or stiff problems
 - Loosen tolerances: `rtol=1e-3, atol=1e-5`
 - Check that BCs are consistent with the IC at `t=0`
+
+**`solve_steady()` returns `success=False`**
+- Read `sol.message`: it gives the iteration count, the last correction, or a singular Jacobian
+- Start closer to the answer with `guess=`, or raise `maxiter`
+- A singular Jacobian usually means no unique steady state, e.g. Neumann on every wall
+- If Newton still fails, run `solve()` to a long time and use the result as `guess`
+
+**`TypeError: solve_steady() got an unexpected keyword argument 'method'`**
+- Removed in 1.2.0. Delete the argument; Newton handles linear and nonlinear problems
 
 **Fronts or shocks are smeared**
 - First-order `'upwind'` adds numerical diffusion $\tfrac{c\,\Delta x}{2}\,\partial_{xx}$
