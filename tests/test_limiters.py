@@ -13,7 +13,7 @@ Covers
   sparsity            — widened pattern for limited schemes, periodic wrap;
                         the pattern covers the true (numerical) Jacobian in
                         1D and 2D for every scheme
-  steady              — 'auto' converges with a (nonlinear) limiter
+  steady              — converges with a (nonlinear) limiter
   2D                  — TVD, accuracy, y-uniform 2D == 1D, flux == advection
   API                 — unknown scheme -> ValueError; factories pass scheme
 """
@@ -262,7 +262,6 @@ class TestSparsityAndSteady:
         eq.set_bc(side="left",  kind="dirichlet", value=0.0)
         eq.set_bc(side="right", kind="dirichlet", value=1.0)
         sol = eq.solve_steady()
-        assert sol.solver == "nonlinear"
         assert sol.success
         exact = (np.exp(Pe * (x - 1.0)) - np.exp(-Pe)) / (1.0 - np.exp(-Pe))
         assert np.max(np.abs(sol.u - exact)) < 2e-2

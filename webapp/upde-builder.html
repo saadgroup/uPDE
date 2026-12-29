@@ -289,13 +289,7 @@ pre#codebox { font-family:var(--mono); font-size:11.5px; line-height:1.7; color:
     </div>
     <div class="sb-ctrl" id="sb-steady">
       <div class="sb-label">Steady-state solver</div>
-      <label>method</label>
-      <select id="steady-method" onchange="render()">
-        <option value="auto">auto (default) — Newton</option>
-        <option value="linear">linear — one sparse solve</option>
-        <option value="nonlinear">nonlinear — sparse Newton</option>
-      </select>
-      <div style="font-size:10px;color:var(--text3);margin-top:4px;line-height:1.5">Guess set via IC row below (used by Newton).<br>Check sol.success and sol.residual.</div>
+      <div style="font-size:10px;color:var(--text3);margin-top:4px;line-height:1.5">Newton. Guess set via IC row below.<br>Check sol.success.</div>
     </div>
     <div class="sb-ctrl">
       <div class="sb-label">Grid</div>
@@ -1044,7 +1038,6 @@ const _buildCodeHTML = buildCodeHTML;
 buildCodeHTML = function() {
   if (solveMode !== 'steady') return _buildCodeHTML();
   const d2 = is2d();
-  const method = (gv('steady-method')||'auto').split(' ')[0];
   const gx0=gv('gx0')||'0', gx1=gv('gx1')||'1', gn=gv('gn')||'64';
   const gy0=gv('gy0')||'0', gy1=gv('gy1')||'1', gny=gv('gny')||'64';
   const L = [];
@@ -1085,17 +1078,15 @@ buildCodeHTML = function() {
     }
     L.push('');
   }
+  const gArg = guessFields.length ? 'guess=guess' : '';
   if (fields.length===1) {
-    L.push('sol = eq_'+fields[0].name+'.solve_steady(');
+    L.push('sol = eq_'+fields[0].name+'.solve_steady('+gArg+')');
   } else {
-    L.push('sol = PDESystem(['+fields.map(f=>'eq_'+f.name).join(', ')+']). solve_steady(');
+    L.push('sol = PDESystem(['+fields.map(f=>'eq_'+f.name).join(', ')+']).solve_steady('+gArg+')');
   }
-  if (guessFields.length) L.push('    guess=guess,');
-  L.push('    method=<span class="st">\''+method+'\'</span>,');
-  L.push(')');
   L.push('');
   L.push('<span class="cm"># check convergence</span>');
-  L.push('<span class="cm"># print(sol.success, f\'residual: {sol.residual:.2e}\', sol.solver)</span>');
+  L.push('<span class="cm"># print(sol.success, f\'residual: {sol.residual:.2e}\')</span>');
   L.push('');
   fields.forEach(f => L.push('<span class="cm"># sol.'+f.name+'  shape ('+(d2?'nx, ny':'nx,')+')</span>'));
   return L.join('\n');

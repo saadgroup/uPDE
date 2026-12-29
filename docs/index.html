@@ -688,7 +688,7 @@ eq_i.add_term(<span class="kw">lambda</span> Vr, Div_flux_x, Div_flux_y:
    Div_flux_x(eps_i,Vr) + Div_flux_y(eps_i,Vr))</pre>
 
     <div class="step-heading s3"><span class="step-badge step3">3</span>Solve</div>
-    <pre><span class="var">sol</span> = PDESystem([eq_r, eq_i]).solve_steady(method=<span class="str">"linear"</span>)</pre>
+    <pre><span class="var">sol</span> = PDESystem([eq_r, eq_i]).solve_steady()</pre>
   </div>
 
   <div style="display:flex;flex-direction:column;gap:12px;height:100%;">

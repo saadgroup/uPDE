@@ -512,34 +512,30 @@ class PDESteadySolution:
     Attributes
     ----------
     <field>  : (nx,) for 1D, (nx, ny) for 2D — steady-state field, by name
-    success  : bool   — linear: residual is at the roundoff level (direct) or
-                        GMRES tolerance (iterative=True).
-                        nonlinear: Newton correction is below tol, relative
-                        to the size of each field.
+    success  : bool   — Newton correction is below tol, relative to the size
+                        of each field, or the residual is at roundoff.
     message  : str    — what the solver did
     residual : float  — max|RHS(phi)| at the solution.  Has the units of the
                         RHS and a roundoff floor that grows as D·phi/dx², so
                         do not compare it with a fixed number; use success.
     nfev     : int    — number of RHS evaluations
-    solver   : str    — 'linear' or 'nonlinear' (which path was taken)
-    raw      : scipy result object | None  (None for direct sparse solve)
+    raw      : None   — kept for symmetry with PDEUnsteadySolution
     """
 
     def __init__(self, x, fun, equations, *,
                  success=True, message='', nfev=0,
-                 solver='linear', raw=None):
+                 raw=None):
         """
         Parameters
         ----------
         x         : flat solution vector (N,)
         fun       : residual vector at solution (N,) — for computing max|R|
         equations : list of PDE
-        success, message, nfev, solver, raw : metadata
+        success, message, nfev, raw : metadata
         """
         self.success  = bool(success)
         self.message  = message
         self.nfev     = int(nfev)
-        self.solver   = solver
         self.raw      = raw
         self.residual = float(np.max(np.abs(fun)))
         self._fields  = [eq.field for eq in equations]
@@ -556,7 +552,7 @@ class PDESteadySolution:
         shape = getattr(self, f0).shape
         return (
             f"PDESteadySolution(fields={self._fields}, shape={shape}, "
-            f"solver={self.solver!r}, success={self.success}, "
+            f"success={self.success}, "
             f"residual={self.residual:.2e}, nfev={self.nfev})"
         )
 
@@ -1197,29 +1193,28 @@ class PDE:
             )
         return PDESystem([self]).solve(t_span, **kwargs)
 
-    def solve_steady(self, guess=None, method='auto', tol=1e-8, iterative=False,
+    def solve_steady(self, guess=None, tol=1e-8, iterative=False, maxiter=50,
                      **kwargs):
         """
-        Solve for the steady state: RHS(phi) = 0.
+        Solve for the steady state, RHS(phi) = 0, by Newton's method.
+        A linear problem takes one Newton step.
 
         Parameters
         ----------
         guess  : scalar | ndarray(nx,) | ndarray(nx,ny), optional
                  Starting point.  Defaults to zeros.
-        method : 'auto' | 'linear' | 'nonlinear'
-                 'auto'      — sparse Newton.  On a linear problem this is one
-                               linear solve, so there is no need to choose.
-                 'nonlinear' — same as 'auto'
-                 'linear'    — one linear solve, for problems known to be linear
         tol    : float
                  Newton stops when its correction to each field is below
-                 tol times the field's largest value.  Not used by linear solves.
+                 tol times the field's largest value.  Default 1e-8.
         iterative : bool
-                 False (default) uses direct sparse solves.  True solves the
-                 problem as linear with preconditioned GMRES, for large 2D
-                 grids (install pyamg for the AMG preconditioner).
-        **kwargs
-                 Forwarded to PDESystem.solve_steady.
+                 How each Newton step is solved.
+                 False (default) — sparse direct solve (LU).
+                 True            — GMRES, preconditioned by AMG if the optional
+                                   package pyamg is installed, else by ILU.
+                                   For large 2D grids.  Falls back to direct
+                                   solves with a warning if GMRES fails.
+        maxiter : int
+                 Maximum Newton iterations.  Default 50.
 
         Returns
         -------
@@ -1239,6 +1234,7 @@ class PDE:
         eq.set_bc(side='right', kind='dirichlet', value=0.0)
         sol = eq.solve_steady()   # sol.T  shape (nx,)
         """
+        _check_steady_kwargs(kwargs)
         external_refs = self.field_refs() - {self.field}
         if external_refs:
             raise ValueError(
@@ -1248,10 +1244,9 @@ class PDE:
             )
         return PDESystem([self]).solve_steady(
             guess={self.field: guess} if guess is not None else None,
-            method=method,
             tol=tol,
             iterative=iterative,
-            **kwargs,
+            maxiter=maxiter,
         )
 
     # ------------------------------------------------------------------
@@ -1485,6 +1480,17 @@ def _build_sparsity(equations):
     return sp_bmat(blocks, format='csr')
 
 
+def _check_steady_kwargs(kwargs):
+    """Reject unknown arguments; explain the removal of method=."""
+    if 'method' in kwargs:
+        raise TypeError(
+            "solve_steady() no longer takes 'method'. It always uses Newton, "
+            "which solves a linear problem in one step. Remove the argument.")
+    if kwargs:
+        raise TypeError(
+            f"solve_steady() got unexpected argument(s) {sorted(kwargs)}")
+
+
 def _color_columns(sparsity):
     """Greedy colouring: columns of one colour share no nonzero row."""
     N = sparsity.shape[1]
@@ -1511,121 +1517,9 @@ def _color_columns(sparsity):
     return colors
 
 
-def _solve_linear_sparse(rhs_steady_fn, N, sparsity, iterative=False):
-    """
-    Recover the linear system  A·x = b  from  F(x) = A·x - b
-    using sparse probing (one probe per colour group).
-
-    Graph colouring is done vectorized with a greedy algorithm.
-    Matrix assembly inner loop is fully vectorized (no Python cell loops).
-
-    Parameters
-    ----------
-    iterative : bool
-        False (default) — use spsolve (direct sparse LU).
-        True            — use GMRES on the row-scaled system, preconditioned
-                          by AMG (pyamg) or ILU (scipy).  Falls back to
-                          spsolve with a warning if GMRES does not converge.
-
-    Returns (x, fun, nfev, success, message).  ``fun`` is evaluated with the
-    real RHS, not A·x - b, so it exposes a problem that is not linear.
-    """
-    b    = -rhs_steady_fn(np.zeros(N))   # b = -F(0)
-    nfev = 1
-
-    colors   = _color_columns(sparsity)
-    n_colors = int(colors.max()) + 1
-
-    # ── Vectorized matrix assembly ────────────────────────────────────────────
-    # Use CSC for fast column slicing (indptr indexes columns in CSC)
-    sp_csc  = sparsity.tocsc()
-    # Build COO arrays to construct A
-    all_rows = []
-    all_cols = []
-    all_vals = []
-
-    for c in range(n_colors):
-        mask_cols = np.where(colors == c)[0]
-        e = np.zeros(N)
-        e[mask_cols] = 1.0
-        col_vals = rhs_steady_fn(e) + b    # = A @ e
-        nfev += 1
-        # For each probed column k, read its nonzero rows from CSC indptr
-        for k in mask_cols:
-            r_start = sp_csc.indptr[k]
-            r_end   = sp_csc.indptr[k + 1]
-            nz_rows = sp_csc.indices[r_start:r_end]
-            all_rows.append(nz_rows)
-            all_cols.append(np.full(len(nz_rows), k, dtype=np.int32))
-            all_vals.append(col_vals[nz_rows])
-
-    all_rows = np.concatenate(all_rows)
-    all_cols = np.concatenate(all_cols)
-    all_vals = np.concatenate(all_vals)
-    import scipy.sparse as _sp2
-    A_csr = _sp2.csr_matrix((all_vals, (all_rows, all_cols)), shape=(N, N))
-
-    # ── Solve ─────────────────────────────────────────────────────────────────
-    label, note, converged = 'spsolve', '', False
-    if iterative:
-        x, label, converged = _gmres_scaled(A_csr, b)
-        if not converged:
-            warnings.warn(
-                f"{label} did not converge; using the direct solver (spsolve) "
-                f"instead.", RuntimeWarning, stacklevel=4)
-            note  = f' ({label} did not converge)'
-            label = 'spsolve'
-    if not converged:
-        x = spsolve(A_csr, b)
-
-    fun   = rhs_steady_fn(x)
-    nfev += 1
-
-    if not np.all(np.isfinite(x)):
-        return x, fun, nfev, False, (
-            f'{label}{note}: singular system, no unique steady solution')
-
-    if converged:
-        success = _residual_ok_iterative(A_csr, x, b, fun)
-        level   = 'GMRES tolerance'
-    else:
-        success = _residual_at_roundoff(A_csr, x, b, fun)
-        level   = 'roundoff'
-        if not success:
-            # Probing recovers A only to roundoff in F.  When b is large that
-            # can dominate, and one step of iterative refinement removes it.
-            # It cannot repair a problem that is not linear.
-            x2    = x + spsolve(A_csr, -fun)
-            fun2  = rhs_steady_fn(x2)
-            nfev += 1
-            if (np.all(np.isfinite(x2))
-                    and _residual_at_roundoff(A_csr, x2, b, fun2)):
-                x, fun, success = x2, fun2, True
-
-    norm = float(np.max(np.abs(fun)))
-    if success:
-        msg = f'{label}{note}: solved, residual at {level} (max|R|={norm:.2e})'
-    else:
-        msg = (f'{label}{note}: residual far above {level} (max|R|={norm:.2e}). '
-               f"The problem is probably nonlinear; use method='nonlinear'")
-    return x, fun, nfev, success, msg
-
-
-def _residual_at_roundoff(A, x, b, R, factor=1e3):
-    """
-    True if R = F(x) is no larger than the roundoff of evaluating A·x - b.
-
-    The floor  eps·(|A||x| + |b|)  is taken row by row, so the test does not
-    depend on units or grid spacing, and Dirichlet rows (coefficient 1) are not
-    mixed with interior rows (coefficient ~D/dx²).  Correct direct solves sit
-    at 0.4-2 times the floor; a nonlinear problem solved as linear is many
-    orders of magnitude above it.
-    """
-    floor = np.finfo(float).eps * (abs(A) @ np.abs(x) + np.abs(b))
-    return bool(np.all(np.abs(R) <= factor * floor))
-
-
-_GMRES_RTOL = 1e-10
+# Relative tolerance of the inner solve.  Newton removes what is left, so a
+# tighter value costs GMRES iterations without improving the answer.
+_GMRES_RTOL = 1e-5
 
 
 def _row_weights(A):
@@ -1634,28 +1528,21 @@ def _row_weights(A):
     return 1.0 / np.where(big > 0, big, 1.0)
 
 
-def _residual_ok_iterative(A, x, b, R):
+def _gmres_scaled(J, r, scale, slices):
     """
-    Same purpose as _residual_at_roundoff for a GMRES solution, which carries
-    iterative error: compare row-scaled residuals with the GMRES tolerance.
-    """
-    w     = _row_weights(A)
-    scale = np.max(w * (abs(A) @ np.abs(x) + np.abs(b)))
-    return bool(np.max(w * np.abs(R)) <= 100 * _GMRES_RTOL * scale)
+    Solve  J·dy = r  by preconditioned GMRES on the scaled system.
+    Returns (dy, label, converged).
 
-
-def _gmres_scaled(A, b):
-    """
-    Preconditioned GMRES on the row-scaled system.  Returns (x, label, converged).
-
-    Dirichlet rows have coefficient 1 and interior rows ~D/dx², which can
-    differ by many orders of magnitude.  Without row scaling AMG-GMRES stalls
+    Rows are scaled by their largest entry and columns by the size of their
+    field.  Dirichlet rows have coefficient 1 and interior rows ~D/dx², which
+    can differ by many orders of magnitude; without scaling AMG-GMRES stalls
     and the ILU factorisation breaks down.
     """
-    N  = len(b)
-    w  = _row_weights(A)
-    As = (sp.diags(w) @ A).tocsr()
-    bs = w * b
+    N = len(r)
+    A = (J @ sp.diags(scale)).tocsr()
+    w = _row_weights(A)
+    A = (sp.diags(w) @ A).tocsr()
+    b = w * r
     try:
         import pyamg
     except ImportError:
@@ -1663,18 +1550,22 @@ def _gmres_scaled(A, b):
     label = 'AMG-GMRES' if pyamg is not None else 'ILU-GMRES'
     try:
         if pyamg is not None:
-            M = pyamg.smoothed_aggregation_solver(As).aspreconditioner()
+            # one multigrid hierarchy per field; GMRES handles the coupling
+            amg = [pyamg.smoothed_aggregation_solver(A[sl, sl]).aspreconditioner()
+                   for sl in slices]
+            M   = spla.LinearOperator((N, N), lambda v: np.concatenate(
+                [m @ v[sl] for m, sl in zip(amg, slices)]))
         else:
             M = spla.LinearOperator(
-                (N, N), spla.spilu(As.tocsc(), fill_factor=10).solve)
+                (N, N), spla.spilu(A.tocsc(), fill_factor=10).solve)
         # maxiter counts restart cycles of 20 iterations each
         try:
-            x, info = spla.gmres(As, bs, M=M, rtol=_GMRES_RTOL, maxiter=25)
+            z, info = spla.gmres(A, b, M=M, rtol=_GMRES_RTOL, maxiter=25)
         except TypeError:       # scipy < 1.12 calls rtol 'tol'
-            x, info = spla.gmres(As, bs, M=M, tol=_GMRES_RTOL, maxiter=25)
+            z, info = spla.gmres(A, b, M=M, tol=_GMRES_RTOL, maxiter=25)
     except (RuntimeError, ValueError, np.linalg.LinAlgError):
         return np.full(N, np.nan), label, False
-    return x, label, bool(info == 0 and np.all(np.isfinite(x)))
+    return scale * z, label, bool(info == 0 and np.all(np.isfinite(z)))
 
 
 def _field_scale(y, slices):
@@ -1692,29 +1583,43 @@ def _assemble_jacobian_sparse(rhs_fn, y, R0, sparsity, colors, scale):
     Sparse forward-difference Jacobian  J = dR/dy  at y, one RHS evaluation
     per colour.  The step is relative to the size of each field.
 
+    Far from the solution R0 can be so large that such a step is lost in its
+    roundoff (e.g. a large source and a zero guess).  The step is then
+    increased; later iterations, with a smaller R0, recover the small step.
+
     Returns (J_csr, nfev).
     """
     N    = len(y)
-    h    = np.sqrt(np.finfo(float).eps) * scale
-    h    = (y + h) - y              # the step actually taken in floating point
+    eps  = np.finfo(float).eps
     pat  = sparsity.tocoo()
-    vals = np.zeros(pat.nnz)
     n_colors = int(colors.max()) + 1
+    nfev = 0
 
-    for c in range(n_colors):
-        dR   = rhs_fn(y + np.where(colors == c, h, 0.0)) - R0
-        here = colors[pat.col] == c
-        vals[here] = dR[pat.row[here]] / h[pat.col[here]]
+    for grow in (1.0, 1e3, 1e6, 1e9):
+        h    = (y + np.sqrt(eps) * grow * scale) - y    # step actually taken
+        vals = np.zeros(pat.nnz)
+        for c in range(n_colors):
+            dR    = rhs_fn(y + np.where(colors == c, h, 0.0)) - R0
+            nfev += 1
+            here  = colors[pat.col] == c
+            vals[here] = dR[pat.row[here]] / h[pat.col[here]]
+        J = sp.csr_matrix((vals, (pat.row, pat.col)), shape=(N, N))
 
-    return sp.csr_matrix((vals, (pat.row, pat.col)), shape=(N, N)), n_colors
+        noise = eps * np.abs(R0) / h
+        big   = abs(J).max(axis=1).toarray().ravel()
+        if not np.any(noise > 1e-3 * big):
+            break
+
+    return J, nfev
 
 
-def _solve_nonlinear_sparse(rhs_fn, y0, sparsity, slices, tol=1e-8, maxiter=50):
+def _solve_nonlinear_sparse(rhs_fn, y0, sparsity, slices, tol=1e-8, maxiter=50,
+                            iterative=False):
     """
     Sparse Newton solver for  R(y) = 0.
 
     At each iteration:
-        J · Δy = -R(y)              (sparse direct solve)
+        J · Δy = -R(y)              (sparse direct solve, or GMRES)
         y  ←  y + alpha * Δy        (backtracking line search on alpha)
 
     Every test is independent of units and grid spacing:
@@ -1725,7 +1630,9 @@ def _solve_nonlinear_sparse(rhs_fn, y0, sparsity, slices, tol=1e-8, maxiter=50):
     - A field has converged when its Newton correction, which estimates the
       error, is below tol·max|phi|, or its residual is at roundoff.
 
-    slices : list of slice — location of each field in y.
+    slices    : list of slice — location of each field in y.
+    iterative : bool — solve each step by preconditioned GMRES.  If GMRES
+                fails, warn and use direct solves from then on.
 
     Returns (y, R_final, nfev, success, message).
     """
@@ -1734,12 +1641,13 @@ def _solve_nonlinear_sparse(rhs_fn, y0, sparsity, slices, tol=1e-8, maxiter=50):
     nfev   = 1
     colors = _color_columns(sparsity)
     change = np.inf
+    inner  = 'direct solve'
     eps    = np.finfo(float).eps
     seen   = np.zeros(len(y))       # largest value each field has reached
 
     def fail(why):
         return y, R, nfev, False, (
-            f'Sparse Newton: {why} (max|R|={np.max(np.abs(R)):.2e})')
+            f'Newton ({inner}): {why} (max|R|={np.max(np.abs(R)):.2e})')
 
     for k in range(maxiter + 1):
         scale = _field_scale(y, slices)
@@ -1751,16 +1659,27 @@ def _solve_nonlinear_sparse(rhs_fn, y0, sparsity, slices, tol=1e-8, maxiter=50):
 
         floor    = 10 * eps * (abs(J) @ np.abs(y))
         at_floor = [bool(np.all(np.abs(R[sl]) <= floor[sl])) for sl in slices]
-        done     = (f'Sparse Newton converged, iterations={k}, '
+        done     = (f'Newton ({inner}) converged, iterations={k}, '
                     f'max|R|={np.max(np.abs(R)):.2e}')
         if all(at_floor):
             return y, R, nfev, True, done
 
-        w = _row_weights(J)
-        try:
-            dy = spsolve((sp.diags(w) @ J).tocsr(), -w * R)
-        except Exception as e:
-            return fail(f'linear solve failed at iteration {k}: {e}')
+        w  = _row_weights(J)
+        ok = False
+        if iterative:
+            dy, inner, ok = _gmres_scaled(J, -R, scale, slices)
+            if not ok:
+                warnings.warn(
+                    f"{inner} did not converge at Newton iteration {k}; "
+                    f"continuing with direct solves.",
+                    RuntimeWarning, stacklevel=4)
+                iterative = False
+        if not ok:
+            inner = 'direct solve'
+            try:
+                dy = spsolve((sp.diags(w) @ J).tocsr(), -w * R)
+            except Exception as e:
+                return fail(f'linear solve failed at iteration {k}: {e}')
         if not np.all(np.isfinite(dy)):
             return fail(f'singular Jacobian at iteration {k}')
 
@@ -1772,7 +1691,7 @@ def _solve_nonlinear_sparse(rhs_fn, y0, sparsity, slices, tol=1e-8, maxiter=50):
             R     = rhs_fn(y)
             nfev += 1
             return y, R, nfev, True, (
-                f'Sparse Newton converged, iterations={k + 1}, '
+                f'Newton ({inner}) converged, iterations={k + 1}, '
                 f'max|R|={np.max(np.abs(R)):.2e}')
         if k == maxiter:
             break
@@ -1965,45 +1884,34 @@ class PDESystem:
         )
         return PDEUnsteadySolution(ivp, self.equations)
 
-    def solve_steady(self, guess=None, method='auto', tol=1e-8, iterative=False, **kwargs):
+    def solve_steady(self, guess=None, tol=1e-8, iterative=False, maxiter=50, **kwargs):
         """
-        Solve the coupled steady-state system: RHS(phi_1, phi_2, ...) = 0.
+        Solve the coupled steady-state system RHS(phi_1, phi_2, ...) = 0 by
+        Newton's method.  A linear problem takes one Newton step.
 
         Parameters
         ----------
         guess  : dict, optional
                  {field_name: array | scalar} initial guess per field.
                  Any unspecified field defaults to zeros.
-        method : 'auto' | 'linear' | 'nonlinear'
-                 'auto'      — sparse Newton (Jacobian by coloured finite
-                               differences, sparse direct solve per step).
-                               Takes one step on a linear problem.
-                 'nonlinear' — same as 'auto'
-                 'linear'    — one linear solve, for problems known to be
-                               linear.  success is False if it was not.
-        iterative : bool
-                 True solves the problem as linear (method='linear').
-                 False (default) — spsolve (direct sparse LU).  Fast for small/
-                                   medium grids; memory O(N^1.5) for 2D.
-                 True            — GMRES, preconditioned by AMG if the optional
-                                   package pyamg is installed, else by ILU.
-                                   For large 2D grids.  Falls back to spsolve
-                                   with a warning if GMRES does not converge.
         tol    : float
                  Newton stops when its correction to each field is below
-                 tol times the field's largest value.  Default 1e-8.  Not used by
-                 the linear solvers: a direct solve has no iterations to
-                 stop, and GMRES uses its own relative tolerance (1e-10).
+                 tol times the field's largest value.  Default 1e-8.
+        iterative : bool
+                 How each Newton step is solved.
+                 False (default) — sparse direct solve (LU).
+                 True            — GMRES, preconditioned by AMG if the optional
+                                   package pyamg is installed, else by ILU.
+                                   For large 2D grids.  Falls back to direct
+                                   solves with a warning if GMRES fails.
         maxiter : int
-                 Maximum Newton iterations for method='nonlinear'.  Default 50.
-        **kwargs
-                 Reserved for future use.
+                 Maximum Newton iterations.  Default 50.
 
         Returns
         -------
         PDESteadySolution
 
-        Example — steady heat conduction 
+        Example — steady heat conduction
         --------------------------------
         eq = PDE('T', x=x)
         eq.add_diffusion(diffusivity=1.0)
@@ -2018,6 +1926,7 @@ class PDESystem:
             guess={'cA': np.ones(nx)*5, 'cB': np.ones(nx)*5}
         )
         """
+        _check_steady_kwargs(kwargs)
         guess = dict(guess) if guess is not None else {}
 
         # Build flat initial guess vector
@@ -2035,42 +1944,19 @@ class PDESystem:
 
         sparsity = _build_sparsity(self.equations)
 
-        # 'auto' is Newton.  On a linear problem Newton is one linear solve, so
-        # there is nothing to gain from detecting linearity.  GMRES is only
-        # available on the linear path.
-        if method == 'auto':
-            method = 'linear' if iterative else 'nonlinear'
-        if method not in ('linear', 'nonlinear'):
-            raise ValueError(
-                f"method must be 'auto', 'linear' or 'nonlinear'; got {method!r}")
-        if iterative and method == 'nonlinear':
-            raise ValueError("iterative=True needs a linear problem; "
-                             "it cannot be used with method='nonlinear'")
-
-        if method == 'linear':
-            x, fun, nfev, success, message = _solve_linear_sparse(
-                self._rhs_steady, N, sparsity, iterative=iterative
-            )
-            return PDESteadySolution(
-                x=x, fun=fun, equations=self.equations,
-                success=success, message=message,
-                nfev=nfev, solver='linear', raw=None,
-            )
-
-        # sparse Newton
-        maxiter  = kwargs.pop('maxiter', 50)
         y0_frozen = y0.copy()   # capture initial guess for interior Neumann pins
         def rhs_steady_with_frozen(y):
             return self._rhs_steady(y, y0_frozen=y0_frozen)
         ends   = np.cumsum([eq.n_total for eq in self.equations])
         slices = [slice(e - eq.n_total, e) for e, eq in zip(ends, self.equations)]
         x, fun, nfev, success, message = _solve_nonlinear_sparse(
-            rhs_steady_with_frozen, y0, sparsity, slices, tol=tol, maxiter=maxiter
+            rhs_steady_with_frozen, y0, sparsity, slices, tol=tol,
+            maxiter=maxiter, iterative=iterative
         )
         return PDESteadySolution(
             x=x, fun=fun, equations=self.equations,
             success=success, message=message,
-            nfev=nfev, solver='nonlinear', raw=None,
+            nfev=nfev,
         )
 
     # ------------------------------------------------------------------

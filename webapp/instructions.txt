@@ -181,11 +181,10 @@ sol = eq.solve_steady(guess=np.linspace(1,0,nx))
 sol = PDESystem([eq_A, eq_B]).solve_steady(               # coupled fields
     guess={'cA': np.linspace(5,0,nx), 'cB': np.zeros(nx)},
 )
-method options: 'auto' (default), 'linear', 'nonlinear'
-  'auto'      — sparse Newton; use this almost always, linear or not
-  'linear'    — one sparse linear solve; add iterative=True for large 2D grids
-  'nonlinear' — same as 'auto'; maxiter=50 by default
-tol=1e-8 (default) — Newton only, relative change in each field; linear solves ignore it
+solve_steady always uses Newton, for linear and nonlinear problems alike.
+There is NO method= argument (it raises TypeError). Options: tol, maxiter=50, and
+iterative=True (GMRES per step, for large 2D grids).
+tol=1e-8 (default) — relative change in each field
 guess: scalar or ndarray for eq.solve_steady; dict {field: scalar|ndarray} for
 PDESystem.solve_steady. NOT a callable — evaluate it first:
   guess=np.sin(np.pi*x)                        # 1D
@@ -197,10 +196,9 @@ STEADY SOLUTION:
   sol.success  — True if converged; this is the check to use
   sol.message  — what the solver did, and why if success is False
   sol.residual — max|RHS|, in the units of the RHS; do NOT compare with a fixed number
-  sol.solver   — 'linear' or 'nonlinear' (path actually taken)
   sol.nfev     — number of RHS evaluations
 NEVER: sol.T[:,-1] on a steady solution
-NEVER: method='hybr', 'lm', 'krylov', 'broyden1' — these do not exist
+NEVER: solve_steady(method=...), sol.solver — these do not exist
 
 ━━━ CALLABLE COEFFICIENT SIGNATURE — CRITICAL ━━━
 Coordinates FIRST, then t (optional), then field names:
@@ -260,7 +258,7 @@ WRONG: eq.solve() for coupled equations      # use PDESystem([eq1,eq2]).solve()
 WRONG: side='all' with value=[...]           # use side=['left','right',...] with list instead
 WRONG: add_term returning a tuple            # add_term fn must return a single ndarray
 WRONG: set_bc(side='both', ...)              # removed — use side='all'
-WRONG: solve_steady(method='hybr')           # methods: 'auto', 'linear', 'nonlinear'
+WRONG: solve_steady(method='linear')         # no method argument
 WRONG: solve_steady(guess=lambda x: ...)     # evaluate first: guess=np.sin(np.pi*x)
 WRONG: Burgers('u', x, nu=0.01)              # use viscosity=
 WRONG: WaveEquation('u','ut', x, wavespeed=1) # use speed=

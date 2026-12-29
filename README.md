@@ -471,7 +471,7 @@ Notes:
 - In 2D the reconstruction is applied dimension by dimension (along $x$, then along $y$).
 - Boundary cells fall back to first-order upwind (except with periodic BCs).
 - Limited schemes are nonlinear in $\phi$ even for linear advection, so
-  do not use `solve_steady(method='linear')` with them.
+  `solve_steady()` takes several Newton iterations with them.
 - The no-new-oscillations property is formally guaranteed with strong-stability-preserving
   (SSP) time integrators. The adaptive `solve_ivp` methods are not SSP but behave well at
   typical tolerances.
@@ -503,29 +503,23 @@ a scalar or array for `PDE.solve_steady`, or a dict `{field: scalar | array}` fo
 sol = PDESystem([eqA, eqB]).solve_steady(guess={'cA': 1.0, 'cB': 1.0})
 ```
 
-**Method selection** (`method=`):
+The solver is a sparse Newton iteration, with the Jacobian built by coloured finite
+differences. A linear problem takes one step, so linear and nonlinear problems are called
+the same way. If a problem has more than one steady state, `guess` decides which one
+Newton finds.
 
-| Method | Algorithm | Use when |
-|--------|-----------|----------|
-| `'auto'` (default) | Sparse Newton; Jacobian by coloured finite differences | Almost always |
-| `'nonlinear'` | Same as `'auto'` | |
-| `'linear'` | One sparse linear solve | The problem is known to be linear |
+| Option | Default | Description |
+|--------|---------|-------------|
+| `tol` | `1e-8` | Stop when the Newton correction to each field is below `tol` times that field's largest value |
+| `maxiter` | `50` | Maximum Newton iterations |
+| `iterative` | `False` | Solve each Newton step with preconditioned GMRES instead of a direct sparse solve |
 
-Newton takes a single step on a linear problem, so `'auto'` costs the same as `'linear'`.
-If the problem has more than one steady state, `guess` decides which one Newton finds.
+`iterative=True` is meant for large 2D grids. It uses an algebraic multigrid preconditioner
+if the optional package `pyamg` is installed (`pip install "upde[amg]"`) and incomplete LU
+otherwise, which is usually slower than the direct solve. If GMRES fails, uPDE warns and
+continues with direct solves.
 
-For large linear 2D problems, `iterative=True` solves the problem as linear with GMRES,
-preconditioned by algebraic multigrid if the optional package `pyamg` is installed
-(`pip install pyamg`) and by incomplete LU otherwise. If GMRES does not converge, uPDE
-warns and uses the direct solver.
-
-`tol` (default `1e-8`) and `maxiter` (default 50) control the Newton iterations only.
-Newton stops when its correction to each field is below `tol` times that field's largest
-value. A linear solve has no use for either.
-
-Check `sol.success`, and `sol.message` for the reason. For a linear solve, `success` means
-the residual is at the roundoff level for the problem's own units and grid; a residual far
-above roundoff means the problem was not actually linear. `sol.residual`
+Check `sol.success`, and `sol.message` for the reason. `sol.residual`
 ($\max|\mathrm{RHS}(\phi)|$) has the units of the RHS and its roundoff floor grows as
 $D\phi/\Delta x^2$, so do not compare it with a fixed number.
 
@@ -1077,7 +1071,7 @@ PDE(field, x, y=None)
 | `set_interior_bc(mask, kind, value=)` | Interior obstacle BC |
 | `set_ic(ic)` | Initial condition: scalar, array, or callable |
 | `solve(t_span, **kwargs)` | Solve directly (uncoupled equations only) |
-| `solve_steady(guess=None, method='auto', tol=1e-8, iterative=False, maxiter=50)` | Steady state directly (uncoupled equations only) |
+| `solve_steady(guess=None, tol=1e-8, iterative=False, maxiter=50)` | Steady state directly (uncoupled equations only) |
 
 ---
 
@@ -1090,14 +1084,12 @@ sol = PDESystem([eq1, eq2, ...]).solve(t_span, ICs=None, method='RK45',
 ```
 
 ```python
-sol = PDESystem([eq1, eq2, ...]).solve_steady(guess=None, method='auto', tol=1e-8,
-                                              iterative=False, maxiter=50)
+sol = PDESystem([eq1, eq2, ...]).solve_steady(guess=None, tol=1e-8, iterative=False,
+                                              maxiter=50)
 ```
 
 Validates all field references at construction time.
 For `solve`, `**kwargs` are forwarded to `scipy.integrate.solve_ivp`.
-For `solve_steady`, `method` is `'auto'`, `'linear'`, or `'nonlinear'`; `iterative`
-applies to linear solves only, and `tol` and `maxiter` to Newton only.
 See [Steady-State Problems](#steady-state-problems).
 
 ---
@@ -1117,10 +1109,9 @@ Returned by `solve_steady()`:
 | Attribute | Description |
 |-----------|-------------|
 | `sol.<field>` | Steady field — shape `(nx,)` in 1D, `(nx, ny)` in 2D |
-| `sol.success` | Linear: residual at roundoff (direct) or GMRES tolerance. Nonlinear: relative Newton correction below `tol` |
+| `sol.success` | `True` if Newton converged |
 | `sol.message` | Solver status string |
 | `sol.residual` | $\max\lvert\mathrm{RHS}(\phi)\rvert$ at the solution |
-| `sol.solver` | `'linear'` or `'nonlinear'` — the path actually taken |
 | `sol.nfev` | Number of RHS evaluations |
 
 ---
