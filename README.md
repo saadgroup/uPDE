@@ -258,6 +258,16 @@ eq.set_bc(kind='periodic', side='y')    # 2D — wrap bottom ↔ top
 eq.set_bc(kind='periodic', side='all')  # 2D — fully periodic
 ```
 
+**Leave the endpoint out of a periodic grid.** The two ends of the domain are the same
+point, so including both makes the domain one cell too long and the solution first-order
+accurate:
+
+```python
+x = np.linspace(0, L, n, endpoint=False)    # dx = L/n, period = L
+```
+
+In 2D, do this for each periodic direction.
+
 #### Side shortcuts
 
 | Dimension | `side=` | Edge |
@@ -358,7 +368,7 @@ No other changes to your code are required.
 import numpy as np
 from upde import PDE
 
-x = np.linspace(0, 1, 128)
+x = np.linspace(0, 1, 128, endpoint=False)
 
 eq = PDE('C', x=x)
 
@@ -620,6 +630,7 @@ All coefficients may be scalars, arrays, callables, or string field names
 
 ```python
 # 1D — scalar transport with constant velocity
+x = np.linspace(0, 1, 256, endpoint=False)
 eq = AdvectionDiffusion('T', x=x, velocity=1.0, diffusivity=0.005)
 eq.set_bc(kind='periodic')
 eq.set_ic(np.exp(-((x - 0.3)**2) / 0.01))
@@ -652,7 +663,7 @@ without oscillations; see [Advection Schemes](#advection-schemes).
 **1D only.**
 
 ```python
-x = np.linspace(0, 2*np.pi, 512)
+x = np.linspace(0, 2*np.pi, 512, endpoint=False)   # periodic: leave out the end
 
 # Viscous — shock is regularised
 eq = Burgers('u', x=x, viscosity=0.05)
@@ -691,6 +702,7 @@ entropy-correct where $a$ changes sign (e.g. traffic flow, Burgers with $u$ of b
 
 ```python
 # LWR traffic flow: F(ρ) = ρ(1−ρ), wave speed a = 1−2ρ
+x = np.linspace(0, 1, 256, endpoint=False)
 eq = ConservationLaw('rho', x=x, flux=lambda rho: rho * (1 - rho))
 eq.set_bc(kind='periodic')
 eq.set_ic(0.2 + 0.6 * np.exp(-((x - 0.3)**2) / 0.005))
@@ -790,6 +802,8 @@ pattern formation. Pattern type depends on $F$ and $k$:
 | Chaos | 0.026 | 0.051 |
 
 ```python
+x = np.linspace(0, 1, nx, endpoint=False)
+y = np.linspace(0, 1, ny, endpoint=False)
 gs = GrayScott('u', 'v', x=x, y=y, Du=2e-5, Dv=1e-5, F=0.035, k=0.065)
 gs.u.set_bc(kind='periodic')
 gs.v.set_bc(kind='periodic')

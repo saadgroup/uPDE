@@ -19,6 +19,8 @@
 - `method='auto'` could treat a nonlinear problem as linear and miss a source term.
 - Newton could stall when the guess did not match the boundary values.
 - `iterative=True` stalled or crashed on problems in SI units.
+- Periodic examples, the README and the web builder included both endpoints of the grid,
+  which made the domain one cell too long. They now use `endpoint=False`.
 
 ### Added
 - Optional dependency group `upde[amg]`, which installs `pyamg`.

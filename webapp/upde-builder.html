@@ -559,6 +559,12 @@ function icExprFor(f) {
   if (ic.preset==='custom') return ic.custom||(d2 ? 'lambda x, y: 0.0 * x' : 'lambda x: 0.0');
   return '0.0';
 }
+/* periodic grids leave out the endpoint: both ends are the same point */
+function perArg() {
+  const per = fields.some(f => Object.values(f.bcs).some(b => b && b.kind==='periodic'));
+  return per ? ', endpoint=<span class="kw">False</span>' : '';
+}
+
 /* solve_steady takes guess as a scalar or array: evaluate callables on the grid */
 function guessExprFor(f) {
   const e = icExprFor(f);
@@ -854,8 +860,8 @@ function buildCodeHTML() {
   L.push(`<span class="kw">import</span> numpy <span class="kw">as</span> np`);
   L.push(`<span class="kw">from</span> upde <span class="kw">import</span> PDE, PDESystem`);
   L.push('');
-  L.push(`x = np.linspace(<span class="nm">${gx0}</span>, <span class="nm">${gx1}</span>, <span class="nm">${gn}</span>)`);
-  if (d2) L.push(`y = np.linspace(<span class="nm">${gy0}</span>, <span class="nm">${gy1}</span>, <span class="nm">${gny}</span>)`);
+  L.push(`x = np.linspace(<span class="nm">${gx0}</span>, <span class="nm">${gx1}</span>, <span class="nm">${gn}</span>${perArg()})`);
+  if (d2) L.push(`y = np.linspace(<span class="nm">${gy0}</span>, <span class="nm">${gy1}</span>, <span class="nm">${gny}</span>${perArg()})`);
   L.push('');
 
   fields.forEach(f=>{
@@ -1044,8 +1050,8 @@ buildCodeHTML = function() {
   L.push('<span class="kw">import</span> numpy <span class="kw">as</span> np');
   L.push('<span class="kw">from</span> upde <span class="kw">import</span> PDE, PDESystem');
   L.push('');
-  L.push('x = np.linspace(<span class="nm">'+gx0+'</span>, <span class="nm">'+gx1+'</span>, <span class="nm">'+gn+'</span>)');
-  if (d2) L.push('y = np.linspace(<span class="nm">'+gy0+'</span>, <span class="nm">'+gy1+'</span>, <span class="nm">'+gny+'</span>)');
+  L.push('x = np.linspace(<span class="nm">'+gx0+'</span>, <span class="nm">'+gx1+'</span>, <span class="nm">'+gn+'</span>'+perArg()+')');
+  if (d2) L.push('y = np.linspace(<span class="nm">'+gy0+'</span>, <span class="nm">'+gy1+'</span>, <span class="nm">'+gny+'</span>'+perArg()+')');
   L.push('');
   fields.forEach(f => {
     const n=f.name, yarg=d2?', y=y':'';

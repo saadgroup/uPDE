@@ -34,6 +34,8 @@ There is no uPDE.Grid, no upde.linspace. Just numpy.
 x = np.linspace(x0, x1, nx)          # 1D
 x = np.linspace(x0, x1, nx)          # 2D: x and y are separate 1D arrays
 y = np.linspace(y0, y1, ny)
+PERIODIC direction: ALWAYS add endpoint=False, because both ends are the same point:
+  x = np.linspace(x0, x1, nx, endpoint=False)
 Pass y= to PDE or any factory to activate 2D mode.
 
 ━━━ PDE CLASS ━━━
@@ -133,7 +135,7 @@ eq.set_bc(side='left', kind='dirichlet', value=1.0)   # override left only
 # NOTE: side='all' with a list value raises ValueError
 # Use side=['left','right','bottom','top'] with a matching value list instead
 
-# Periodic:
+# Periodic (build the grid with endpoint=False in each periodic direction):
 eq.set_bc(kind='periodic')                    # 1D periodic
 eq.set_bc(kind='periodic', side='x')          # 2D: left<->right
 eq.set_bc(kind='periodic', side='y')          # 2D: bottom<->top
