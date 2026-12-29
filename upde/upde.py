@@ -200,7 +200,7 @@ def _callable_field_refs(fn):
 # Differential operators — BC-aware, injected into add_term callables
 # ---------------------------------------------------------------------------
 
-def _build_operators(eq, fields_nd, bct, t=0.0):
+def _build_operators(eq, fields_nd, bct, t=0.0, solids=None):
     """
     Build BC-aware differential operators for use inside add_term callables.
 
@@ -215,7 +215,23 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
       - ndarray of shape (nx,) or (nx,ny)
       - a string field name  (looked up in fields_nd at eval time)
       - a scalar             (broadcast to grid shape)
+
+    solids : dict {field_name: bool array | None} -- zero-flux obstacles.
+    The obstacle of the field being differentiated applies, whichever
+    equation the term is in: Dx(p) in a momentum equation sees the walls
+    of p.  For an expression such as Dx(T**2), which is not itself a field,
+    the obstacle of the equation's own field applies.
     """
+    solids = solids or {}
+
+    def _solid_of(phi):
+        if isinstance(phi, str):
+            return solids.get(phi)
+        for name, arr in fields_nd.items():
+            if arr is phi:
+                return solids.get(name)
+        return solids.get(eq.field)
+
     def _resolve(phi):
         if isinstance(phi, str):
             return fields_nd[phi]
@@ -237,12 +253,15 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
 
         def Dx(phi, scheme='central', c=None):
             """∂phi/∂x. scheme='central' (default) or 'upwind' (requires c)."""
+            solid = _solid_of(phi)
             phi = _resolve(phi)
             n   = phi.shape[0]
             phi_ext = _ghost_pad(phi, axis=0, bc_lo=bct['x-'], bc_hi=bct['x+'])
             phi_c = np.take(phi_ext, range(1, n+1), axis=0)
             phi_r = np.take(phi_ext, range(2, n+2), axis=0)
             phi_l = np.take(phi_ext, range(0, n),   axis=0)
+            phi_l, phi_r = _wall_values(phi_l, phi_c, phi_r, solid, 0,
+                                        bct['x-'], bct['x+'])
             if scheme == 'central':
                 return (phi_r - phi_l) / (2.0 * dx)
             elif scheme == 'upwind':
@@ -256,12 +275,15 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
 
         def Dy(phi, scheme='central', c=None):
             """∂phi/∂y. scheme='central' (default) or 'upwind' (requires c)."""
+            solid = _solid_of(phi)
             phi = _resolve(phi)
             n   = phi.shape[1]
             phi_ext = _ghost_pad(phi, axis=1, bc_lo=bct['y-'], bc_hi=bct['y+'])
             phi_c = np.take(phi_ext, range(1, n+1), axis=1)
             phi_r = np.take(phi_ext, range(2, n+2), axis=1)
             phi_l = np.take(phi_ext, range(0, n),   axis=1)
+            phi_l, phi_r = _wall_values(phi_l, phi_c, phi_r, solid, 1,
+                                        bct['y-'], bct['y+'])
             if scheme == 'central':
                 return (phi_r - phi_l) / (2.0 * dy)
             elif scheme == 'upwind':
@@ -274,6 +296,7 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
                 raise ValueError(f"scheme must be 'central' or 'upwind'; got '{scheme}'")
 
         def Dxx(phi):
+            solid  = _solid_of(phi)
             phi    = _resolve(phi)
             n      = phi.shape[0]
             padded = _ghost_pad_dirichlet(phi, axis=0,
@@ -282,9 +305,11 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
             r = np.take(padded, range(2, n+2), axis=0)
             c = np.take(padded, range(1, n+1), axis=0)
             l = np.take(padded, range(0, n),   axis=0)
+            l, r = _wall_values(l, c, r, solid, 0, bct['x-'], bct['x+'])
             return (r - 2*c + l) / dx**2
 
         def Dyy(phi):
+            solid  = _solid_of(phi)
             phi    = _resolve(phi)
             n      = phi.shape[1]
             padded = _ghost_pad_dirichlet(phi, axis=1,
@@ -293,6 +318,7 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
             r = np.take(padded, range(2, n+2), axis=1)
             c = np.take(padded, range(1, n+1), axis=1)
             l = np.take(padded, range(0, n),   axis=1)
+            l, r = _wall_values(l, c, r, solid, 1, bct['y-'], bct['y+'])
             return (r - 2*c + l) / dy**2
 
         def Div_x(c, phi):
@@ -302,6 +328,8 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
             ext = _ghost_pad(cp, axis=0, bc_lo=bct['x-'], bc_hi=bct['x+'])
             r   = np.take(ext, range(2, n+2), axis=0)
             l   = np.take(ext, range(0, n),   axis=0)
+            l, r = _wall_fluxes(l, cp, r, _solid_of(phi), 0,
+                                bct['x-'], bct['x+'])
             return -(r - l) / (2.0 * dx)
 
         def Div_y(c, phi):
@@ -311,17 +339,21 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
             ext = _ghost_pad(cp, axis=1, bc_lo=bct['y-'], bc_hi=bct['y+'])
             r   = np.take(ext, range(2, n+2), axis=1)
             l   = np.take(ext, range(0, n),   axis=1)
+            l, r = _wall_fluxes(l, cp, r, _solid_of(phi), 1,
+                                bct['y-'], bct['y+'])
             return -(r - l) / (2.0 * dy)
 
         def Div_flux_x(k, phi):
             return _diffuse_2d(_resolve(phi), _resolve(k), dx, axis=0,
                                bc_lo=bct['x-'], bc_hi=bct['x+'],
-                               g_lo=gn['x-'], g_hi=gn['x+'])
+                               g_lo=gn['x-'], g_hi=gn['x+'],
+                               solid=_solid_of(phi))
 
         def Div_flux_y(k, phi):
             return _diffuse_2d(_resolve(phi), _resolve(k), dy, axis=1,
                                bc_lo=bct['y-'], bc_hi=bct['y+'],
-                               g_lo=gn['y-'], g_hi=gn['y+'])
+                               g_lo=gn['y-'], g_hi=gn['y+'],
+                               solid=_solid_of(phi))
 
     else:
         dx    = eq.dx
@@ -340,16 +372,18 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
 
         def Dx(phi, scheme='central', c=None):
             """∂phi/∂x. scheme='central' (default) or 'upwind' (requires c)."""
+            solid = _solid_of(phi)
             phi = _resolve(phi).reshape(-1)
             p   = _ghost_pad(phi, 0, bc_lo, bc_hi)
+            l, r = _wall_values(p[:-2], phi, p[2:], solid, 0, bc_lo, bc_hi)
             if scheme == 'central':
-                return (p[2:] - p[:-2]) / (2.0 * dx)
+                return (r - l) / (2.0 * dx)
             elif scheme == 'upwind':
                 if c is None:
                     raise ValueError("Dx(..., scheme='upwind') requires c=velocity")
                 c = _resolve(c).reshape(-1)
-                return np.where(c >= 0, (phi - p[:-2]) / dx,
-                                        (p[2:] - phi)  / dx)
+                return np.where(c >= 0, (phi - l) / dx,
+                                        (r - phi) / dx)
             else:
                 raise ValueError(f"scheme must be 'central' or 'upwind'; got '{scheme}'")
 
@@ -359,7 +393,9 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
         def Dxx(phi):
             p = _ghost_pad_dirichlet(_resolve(phi).reshape(-1), 0,
                                      bc_lo_d, bc_hi_d, val_lo, val_hi)
-            return (p[2:] - 2*p[1:-1] + p[:-2]) / dx**2
+            c    = p[1:-1]
+            l, r = _wall_values(p[:-2], c, p[2:], _solid_of(phi), 0, bc_lo, bc_hi)
+            return (r - 2*c + l) / dx**2
 
         def Dyy(phi):
             raise NotImplementedError("Dyy is not defined for 1D problems.")
@@ -368,14 +404,16 @@ def _build_operators(eq, fields_nd, bct, t=0.0):
             """-d(c*phi)/dx, central differences."""
             cp = _resolve(c) * _resolve(phi)
             p  = _ghost_pad(cp, 0, bc_lo, bc_hi)
-            return -(p[2:] - p[:-2]) / (2.0 * dx)
+            l, r = _wall_fluxes(p[:-2], cp, p[2:], _solid_of(phi), 0, bc_lo, bc_hi)
+            return -(r - l) / (2.0 * dx)
 
         def Div_y(c, phi):
             raise NotImplementedError("Div_y is not defined for 1D problems.")
 
         def Div_flux_x(k, phi):
             lo, hi = eq._bc_1d(t)
-            return _diffuse_1d(_resolve(phi), _resolve(k), dx, lo, hi)
+            return _diffuse_1d(_resolve(phi), _resolve(k), dx, lo, hi,
+                               solid=_solid_of(phi))
 
         def Div_flux_y(k, phi):
             raise NotImplementedError("Div_flux_y is not defined for 1D problems.")
@@ -424,13 +462,9 @@ class _InteriorBC:
     Descriptor for an interior region (obstacle / inclusion).
 
     kind    : 'dirichlet' — fix the field value inside the mask
-              'neumann'   — approximate zero-flux: interior cells are frozen
-                            (rhs=0). NOTE: this is a first-order approximation.
-                            The fluid stencil at interface cells still reaches
-                            into the frozen solid, so the no-flux condition is
-                            only weakly enforced. Sufficient for pressure in NS
-                            and coarse thermal insulation, but not accurate for
-                            sharp flux-free boundaries.
+              'neumann'   — zero flux through every face between a masked
+                            node and an unmasked one.  Masked nodes are not
+                            evolved and their value is never used.
     mask    : bool ndarray matching the field shape — True = interior/solid
     value   : scalar | callable(t) | callable(x[,y])  (Dirichlet only)
     """
@@ -442,6 +476,8 @@ class _InteriorBC:
             )
         if kind == 'dirichlet' and value is None:
             raise ValueError("Interior Dirichlet BC requires a value.")
+        if kind == 'neumann' and value is not None and (callable(value) or value != 0):
+            raise ValueError("Interior Neumann BC is zero-flux only; omit value.")
         self.kind  = kind
         self.mask  = np.asarray(mask, dtype=bool)
         self.value = value
@@ -1035,11 +1071,9 @@ class PDE:
         """
         Mark an interior region as a solid obstacle or inclusion.
 
-        This implements the inactive-cell approach: the RHS at all masked
-        points is forced to zero (or dvalue/dt for time-varying Dirichlet)
-        at every time step, so the integrator never evolves those cells.
-        Neighbouring active cells see the obstacle's fixed values through
-        the stencil, which imposes an approximate interface condition.
+        Masked nodes are not evolved.  With 'dirichlet' the surrounding nodes
+        see the prescribed value; with 'neumann' no flux crosses the faces
+        between masked and unmasked nodes.
 
         Parameters
         ----------
@@ -1049,11 +1083,13 @@ class PDE:
                 'dirichlet' — fix the field to *value* inside the mask.
                               Use for no-slip walls (value=0), heated
                               cylinders (value=T_wall), etc.
-                'neumann'   — zero-flux approximation.  The interior cells
-                              are frozen at their IC values and the stencil
-                              at interface cells naturally sees those fixed
-                              values, giving an approximate no-flux wall.
-                              value= is ignored.
+                'neumann'   — insulating (zero-flux) obstacle.  The wall
+                              lies halfway between masked and unmasked nodes.
+                              Diffusive and add_flux fluxes through it are
+                              exactly zero; add_advection and Dx/Dy see a zero
+                              gradient there.  Use for insulated or
+                              impermeable bodies, and for pressure at a solid
+                              wall.  Takes no value.
         value : scalar | callable(t) | None
                 Prescribed field value inside the obstacle (Dirichlet only).
                 callable(t) is evaluated at each time step, enabling
@@ -1065,9 +1101,10 @@ class PDE:
           domain-edge BCs, so they always win at masked points.
         * The IC at masked points is automatically snapped to *value* at
           t=t0 when PDESystem.solve() is called, ensuring consistency.
-        * For Neumann ('no-flux') obstacles, initialise the field inside
-          the mask to the ambient value you want the wall to hold; uPDE
-          will keep it frozen there.
+        * Inside a Neumann obstacle the solution keeps its initial value (or
+          the guess, in solve_steady).  That value has no effect outside.
+        * In add_term, apply operators to the field itself: write Dx(p)/rho,
+          not Dx(p/rho), so uPDE knows which obstacle applies.
         * Multiple calls accumulate — you can place several obstacles of
           different kinds on the same field.
 
@@ -1078,10 +1115,9 @@ class PDE:
             mask = (X - cx)**2 + (Y - cy)**2 < r**2
             eq.set_interior_bc(mask, kind='dirichlet', value=2.0)
 
-        Insulating obstacle (zero-flux, frozen at ambient T=0)::
+        Insulating obstacle (zero flux)::
 
             eq.set_interior_bc(mask, kind='neumann')
-            # initialise IC to 0 everywhere, including inside mask
 
         Pulsating heat source::
 
@@ -1100,6 +1136,16 @@ class PDE:
     # ------------------------------------------------------------------
     # Public API: initial condition
     # ------------------------------------------------------------------
+
+    def _solid_mask(self):
+        """Nodes inside zero-flux obstacles, or None.  Later calls win."""
+        solid = None
+        for ibc in self._interior_bcs:
+            if ibc.kind == 'neumann':
+                solid = ibc.mask.copy() if solid is None else solid | ibc.mask
+            elif solid is not None:
+                solid = solid & ~ibc.mask
+        return solid if solid is not None and solid.any() else None
 
     def set_ic(self, ic):
         """
@@ -2009,10 +2055,8 @@ class PDESystem:
                         val = 0.0
                     rhs[ibc.mask] = phi[ibc.mask] - val
                 elif ibc.kind == 'neumann':
-                    # Interior Neumann nodes are frozen in the transient solver
-                    # (RHS=0). In the steady solver this gives zero Jacobian rows
-                    # making the system singular. Pin to initial-guess values so
-                    # the Jacobian sees a unit diagonal and Newton leaves them fixed.
+                    # Solid nodes have RHS=0 and no neighbour reads them, which
+                    # would make the Jacobian singular.  Pin them to the guess.
                     if y0_frozen is not None:
                         frozen_chunk = y0_frozen[offset:offset + eq.n_total]
                         frozen_phi   = frozen_chunk.reshape(phi.shape)
@@ -2074,6 +2118,8 @@ class PDESystem:
         rhs_nd = {eq.field: np.zeros((eq.nx, eq.ny) if eq.is_2d else (eq.nx,))
                   for eq in self.equations}
 
+        solids = {eq.field: eq._solid_mask() for eq in self.equations}
+
         for eq in self.equations:
             phi    = fields_nd[eq.field]
             coords = eq._coords()
@@ -2081,6 +2127,7 @@ class PDESystem:
 
             # --- Advection: convective form  -c * dphi/d{x,y}, upwind on sign(c) ---
             bct = eq._bc_types_2d() if eq.is_2d else {}
+            sol = solids[eq.field]      # zero-flux obstacle, or None
             for term in eq._advection:
                 scheme = term.get('scheme', 'upwind')
                 if eq.is_2d:
@@ -2089,28 +2136,28 @@ class PDESystem:
                     elif scheme == 'upwind':
                         conv2d = _convect_2d
                     else:
-                        def conv2d(phi, c, d, axis, bc_lo, bc_hi, _s=scheme):
+                        def conv2d(phi, c, d, axis, bc_lo, bc_hi, solid, _s=scheme):
                             return _convect_limited(phi, c, d, _s, axis,
-                                                    bc_lo, bc_hi)
+                                                    bc_lo, bc_hi, solid)
                     if term['velocity_x'] is not None:
                         cx  = _call(term['velocity_x'], coords, fields_nd, t=t)
                         rhs -= conv2d(phi, cx, eq.dx, axis=0,
-                                      bc_lo=bct['x-'], bc_hi=bct['x+'])
+                                      bc_lo=bct['x-'], bc_hi=bct['x+'], solid=sol)
                     if term['velocity_y'] is not None:
                         cy  = _call(term['velocity_y'], coords, fields_nd, t=t)
                         rhs -= conv2d(phi, cy, eq.dy, axis=1,
-                                      bc_lo=bct['y-'], bc_hi=bct['y+'])
+                                      bc_lo=bct['y-'], bc_hi=bct['y+'], solid=sol)
                 else:
                     c     = _call(term['velocity'], coords, fields_nd, t=t)
                     bc_lo = 'periodic' if any(bc.kind=='periodic' for bc in eq._bcs) else 'none'
                     bc_hi = bc_lo
                     if scheme == 'upwind':
-                        rhs -= _convect_1d(phi, c, eq.dx, bc_lo, bc_hi)
+                        rhs -= _convect_1d(phi, c, eq.dx, bc_lo, bc_hi, sol)
                     elif scheme == 'central':
-                        rhs -= _convect_central_1d(phi, c, eq.dx, bc_lo, bc_hi)
+                        rhs -= _convect_central_1d(phi, c, eq.dx, bc_lo, bc_hi, sol)
                     else:
                         rhs -= _convect_limited_1d(phi, c, eq.dx, scheme,
-                                                   bc_lo, bc_hi)
+                                                   bc_lo, bc_hi, sol)
 
             # --- Diffusion ---
             for term in eq._diffusion:
@@ -2120,16 +2167,16 @@ class PDESystem:
                         Dx   = _call(term['diffusivity_x'], coords, fields_nd, t=t)
                         rhs += _diffuse_2d(phi, Dx, eq.dx, axis=0,
                                            bc_lo=bct['x-'], bc_hi=bct['x+'],
-                                           g_lo=gn['x-'], g_hi=gn['x+'])
+                                           g_lo=gn['x-'], g_hi=gn['x+'], solid=sol)
                     if term['diffusivity_y'] is not None:
                         Dy   = _call(term['diffusivity_y'], coords, fields_nd, t=t)
                         rhs += _diffuse_2d(phi, Dy, eq.dy, axis=1,
                                            bc_lo=bct['y-'], bc_hi=bct['y+'],
-                                           g_lo=gn['y-'], g_hi=gn['y+'])
+                                           g_lo=gn['y-'], g_hi=gn['y+'], solid=sol)
                 else:
                     D    = _call(term['diffusivity'], coords, fields_nd, t=t)
                     lo, hi = eq._bc_1d(t)
-                    rhs += _diffuse_1d(phi, D, eq.dx, lo, hi)
+                    rhs += _diffuse_1d(phi, D, eq.dx, lo, hi, sol)
 
             # --- Sources ---
             for term in eq._sources:
@@ -2144,7 +2191,7 @@ class PDESystem:
                         if term.get(key) is not None:
                             rhs -= _flux_limited(term[key], phi, d,
                                                  term['scheme'], ax,
-                                                 bct[lo], bct[hi])
+                                                 bct[lo], bct[hi], sol)
                     continue
                 if eq.is_2d:
                     if term.get('flux_x') is not None:
@@ -2152,39 +2199,44 @@ class PDESystem:
                         F  = fn(phi)
                         if term['scheme'] == 'central':
                             rhs -= _central_flux_2d(F, eq.dx, axis=0,
-                                                    bc_lo=bct['x-'], bc_hi=bct['x+'])
+                                                    bc_lo=bct['x-'], bc_hi=bct['x+'],
+                                                    solid=sol)
                         else:
                             a = _wave_speed(fn, phi)
                             rhs -= _upwind_flux_2d(F, a, phi, eq.dx, axis=0,
-                                                   bc_lo=bct['x-'], bc_hi=bct['x+'])
+                                                   bc_lo=bct['x-'], bc_hi=bct['x+'],
+                                                   solid=sol)
                     if term.get('flux_y') is not None:
                         fn = term['flux_y']
                         F  = fn(phi)
                         if term['scheme'] == 'central':
                             rhs -= _central_flux_2d(F, eq.dy, axis=1,
-                                                    bc_lo=bct['y-'], bc_hi=bct['y+'])
+                                                    bc_lo=bct['y-'], bc_hi=bct['y+'],
+                                                    solid=sol)
                         else:
                             a = _wave_speed(fn, phi)
                             rhs -= _upwind_flux_2d(F, a, phi, eq.dy, axis=1,
-                                                   bc_lo=bct['y-'], bc_hi=bct['y+'])
+                                                   bc_lo=bct['y-'], bc_hi=bct['y+'],
+                                                   solid=sol)
                 else:
                     fn = term['flux']
                     bc_lo = 'periodic' if any(bc.kind == 'periodic'
                                               for bc in eq._bcs) else 'none'
                     if term['scheme'] in _LIMITED_SCHEMES:
                         rhs -= _flux_limited_1d(fn, phi, eq.dx, term['scheme'],
-                                                bc_lo, bc_lo)
+                                                bc_lo, bc_lo, sol)
                         continue
                     F  = fn(phi)
                     if term['scheme'] == 'central':
-                        rhs -= _central_flux_1d(F, eq.dx, bc_lo, bc_lo)
+                        rhs -= _central_flux_1d(F, eq.dx, bc_lo, bc_lo, sol)
                     else:
                         a = _wave_speed(fn, phi)
-                        rhs -= _upwind_flux_1d(F, a, phi, eq.dx, bc_lo, bc_lo)
+                        rhs -= _upwind_flux_1d(F, a, phi, eq.dx, bc_lo, bc_lo, sol)
 
             # --- Generic add_term callables ---
             if eq._generic_terms:
-                ops = _build_operators(eq, fields_nd, bct if eq.is_2d else {}, t=t)
+                ops = _build_operators(eq, fields_nd, bct if eq.is_2d else {},
+                                       t=t, solids=solids)
                 for fn in eq._generic_terms:
                     sig    = inspect.signature(fn)
                     params = sig.parameters
@@ -2226,10 +2278,8 @@ class PDESystem:
                         # Spatial callable value(x[,y]): freeze at IC value
                         rhs[ibc.mask] = 0.0
                 elif ibc.kind == 'neumann':
-                    # Approximate zero-flux: freeze interior cells.
-                    # Interface fluid cells still see the frozen solid value
-                    # in their stencil — a first-order approximation sufficient
-                    # for pressure obstacles and coarse insulation.
+                    # Solid nodes are not evolved.  The stencils above never
+                    # read them, so their value has no effect on the fluid.
                     rhs[ibc.mask] = 0.0
 
             rhs_nd[eq.field] = rhs
@@ -2282,6 +2332,53 @@ def _ghost_pad(arr, axis, bc_lo, bc_hi):
     lo = np.take(arr, [-1] if bc_lo == 'periodic' else [0],  axis=axis)
     hi = np.take(arr, [0]  if bc_hi == 'periodic' else [-1], axis=axis)
     return np.concatenate([lo, arr, hi], axis=axis)
+
+
+def _solid_neighbors(solid, axis, bc_lo='none', bc_hi='none'):
+    """
+    For each node, whether its low-side and high-side neighbour along `axis`
+    is solid, i.e. whether the face between them is a zero-flux wall.
+    Returns (lo, hi).  Ghost nodes outside the domain are not solid.
+    """
+    pad  = np.zeros_like(np.take(solid, [0], axis=axis))
+    g_lo = np.take(solid, [-1], axis=axis) if bc_lo == 'periodic' else pad
+    g_hi = np.take(solid, [0],  axis=axis) if bc_hi == 'periodic' else pad
+    ext  = np.concatenate([g_lo, solid, g_hi], axis=axis)
+    n    = solid.shape[axis]
+    return (ext[_axis_slice(solid.ndim, axis, 0, n)],
+            ext[_axis_slice(solid.ndim, axis, 2, n + 2)])
+
+
+def _wall_values(l, c, r, solid, axis, bc_lo, bc_hi):
+    """
+    Neighbour values (l, r) of c with solid neighbours replaced by c, which
+    makes the gradient zero on the face shared with a solid node.
+    """
+    if solid is None:
+        return l, r
+    s_lo, s_hi = _solid_neighbors(solid, axis, bc_lo, bc_hi)
+    return np.where(s_lo, c, l), np.where(s_hi, c, r)
+
+
+def _wall_fluxes(l, c, r, solid, axis, bc_lo, bc_hi):
+    """
+    Same for a nodal flux whose face value is the average of the two nodes:
+    -c in place of a solid neighbour makes the face flux zero.
+    """
+    if solid is None:
+        return l, r
+    s_lo, s_hi = _solid_neighbors(solid, axis, bc_lo, bc_hi)
+    return np.where(s_lo, -c, l), np.where(s_hi, -c, r)
+
+
+def _close_faces(Fh, solid, axis, bc_lo, bc_hi):
+    """Zero the n+1 face fluxes Fh on every face that touches a solid node."""
+    if solid is None:
+        return Fh
+    n   = solid.shape[axis]
+    ext = _ghost_pad(solid, axis, bc_lo, bc_hi)
+    return np.where(ext[_axis_slice(solid.ndim, axis, 0, n + 1)]
+                    | ext[_axis_slice(solid.ndim, axis, 1, n + 2)], 0.0, Fh)
 
 
 def _mirror_ghosts(arr, axis, bc_lo, bc_hi, d=1.0, g_lo=0.0, g_hi=0.0):
@@ -2384,18 +2481,19 @@ def _wave_speed(flux_fn, phi, eps=1e-6):
     return (flux_fn(phi + h) - flux_fn(phi - h)) / (2.0 * h)
 
 
-def _convect_1d(phi, c, dx, bc_lo='none', bc_hi='none'):
+def _convect_1d(phi, c, dx, bc_lo='none', bc_hi='none', solid=None):
     """
     Convective form  c * dphi/dx  with first-order upwinding on sign(c).
     Returns the term as-is (caller negates: rhs -= _convect_1d(...)).
     """
     p        = _ghost_pad(phi, 0, bc_lo, bc_hi)
-    dphi_bwd = (phi - p[:-2]) / dx   # backward difference  (phi[i] - phi[i-1])
-    dphi_fwd = (p[2:] - phi)  / dx   # forward difference   (phi[i+1] - phi[i])
+    l, r     = _wall_values(p[:-2], phi, p[2:], solid, 0, bc_lo, bc_hi)
+    dphi_bwd = (phi - l) / dx        # backward difference  (phi[i] - phi[i-1])
+    dphi_fwd = (r - phi) / dx        # forward difference   (phi[i+1] - phi[i])
     return c * np.where(c >= 0, dphi_bwd, dphi_fwd)
 
 
-def _convect_2d(phi, c, d, axis, bc_lo='none', bc_hi='none'):
+def _convect_2d(phi, c, d, axis, bc_lo='none', bc_hi='none', solid=None):
     """
     Convective form  c * dphi/d{axis}  with first-order upwinding on sign(c).
     """
@@ -2404,12 +2502,13 @@ def _convect_2d(phi, c, d, axis, bc_lo='none', bc_hi='none'):
     phi_c   = np.take(phi_ext, range(1, n+1), axis=axis)
     phi_r   = np.take(phi_ext, range(2, n+2), axis=axis)
     phi_l   = np.take(phi_ext, range(0, n),   axis=axis)
+    phi_l, phi_r = _wall_values(phi_l, phi_c, phi_r, solid, axis, bc_lo, bc_hi)
     dphi_bwd = (phi_c - phi_l) / d
     dphi_fwd = (phi_r - phi_c) / d
     return c * np.where(c >= 0, dphi_bwd, dphi_fwd)
 
 
-def _upwind_flux(F, a, phi, d, axis=0, bc_lo='none', bc_hi='none'):
+def _upwind_flux(F, a, phi, d, axis=0, bc_lo='none', bc_hi='none', solid=None):
     """
     First-order upwind flux differencing  dF/d{axis}  (1D or 2D) with the
     local Lax-Friedrichs (Rusanov) face flux on the nodal states:
@@ -2431,45 +2530,50 @@ def _upwind_flux(F, a, phi, d, axis=0, bc_lo='none', bc_hi='none'):
     lo  = _axis_slice(F.ndim, axis, 0, n + 1)      # node k-1 of face k
     hi  = _axis_slice(F.ndim, axis, 1, n + 2)      # node k   of face k
     Fh  = 0.5 * (Fe[lo] + Fe[hi]) - 0.5 * np.maximum(ae[lo], ae[hi]) * (pe[hi] - pe[lo])
+    Fh  = _close_faces(Fh, solid, axis, bc_lo, bc_hi)
     return (Fh[_axis_slice(F.ndim, axis, 1, n + 1)]
             - Fh[_axis_slice(F.ndim, axis, 0, n)]) / d
 
 
-def _upwind_flux_1d(F, a, phi, dx, bc_lo='none', bc_hi='none'):
-    return _upwind_flux(F, a, phi, dx, 0, bc_lo, bc_hi)
+def _upwind_flux_1d(F, a, phi, dx, bc_lo='none', bc_hi='none', solid=None):
+    return _upwind_flux(F, a, phi, dx, 0, bc_lo, bc_hi, solid)
 
 
-def _upwind_flux_2d(F, a, phi, d, axis, bc_lo='none', bc_hi='none'):
-    return _upwind_flux(F, a, phi, d, axis, bc_lo, bc_hi)
+def _upwind_flux_2d(F, a, phi, d, axis, bc_lo='none', bc_hi='none', solid=None):
+    return _upwind_flux(F, a, phi, d, axis, bc_lo, bc_hi, solid)
 
 
-def _central_flux_1d(F, dx, bc_lo='none', bc_hi='none'):
+def _central_flux_1d(F, dx, bc_lo='none', bc_hi='none', solid=None):
     """Central differencing of flux  dF/dx  in 1D (ghosts as _ghost_pad)."""
     Fp = _ghost_pad(F, 0, bc_lo, bc_hi)
-    return (Fp[2:] - Fp[:-2]) / (2.0 * dx)
+    l, r = _wall_fluxes(Fp[:-2], F, Fp[2:], solid, 0, bc_lo, bc_hi)
+    return (r - l) / (2.0 * dx)
 
 
-def _central_flux_2d(F, d, axis, bc_lo='none', bc_hi='none'):
+def _central_flux_2d(F, d, axis, bc_lo='none', bc_hi='none', solid=None):
     """Central differencing of flux  dF/d{axis}  in 2D."""
     n     = F.shape[axis]
     F_ext = _ghost_pad(F, axis, bc_lo, bc_hi)
     F_r   = np.take(F_ext, range(2, n+2), axis=axis)
     F_l   = np.take(F_ext, range(0, n),   axis=axis)
+    F_l, F_r = _wall_fluxes(F_l, F, F_r, solid, axis, bc_lo, bc_hi)
     return (F_r - F_l) / (2.0 * d)
 
 
-def _convect_central_1d(phi, c, dx, bc_lo='none', bc_hi='none'):
+def _convect_central_1d(phi, c, dx, bc_lo='none', bc_hi='none', solid=None):
     """Convective form  c * dphi/dx  with second-order central differences."""
     p = _ghost_pad(phi, 0, bc_lo, bc_hi)
-    return c * (p[2:] - p[:-2]) / (2.0 * dx)
+    l, r = _wall_values(p[:-2], phi, p[2:], solid, 0, bc_lo, bc_hi)
+    return c * (r - l) / (2.0 * dx)
 
 
-def _convect_central_2d(phi, c, d, axis, bc_lo='none', bc_hi='none'):
+def _convect_central_2d(phi, c, d, axis, bc_lo='none', bc_hi='none', solid=None):
     """Convective form  c * dphi/d{axis}  with second-order central differences."""
     n       = phi.shape[axis]
     phi_ext = _ghost_pad(phi, axis, bc_lo, bc_hi)
     phi_r   = np.take(phi_ext, range(2, n+2), axis=axis)
     phi_l   = np.take(phi_ext, range(0, n),   axis=axis)
+    phi_l, phi_r = _wall_values(phi_l, phi, phi_r, solid, axis, bc_lo, bc_hi)
     return c * (phi_r - phi_l) / (2.0 * d)
 
 
@@ -2503,7 +2607,7 @@ def _limited_slope(dm, dp, limiter):
     return np.where(same, out, 0.0)
 
 
-def _muscl_faces(phi, limiter, axis=0, bc_lo='none', bc_hi='none'):
+def _muscl_faces(phi, limiter, axis=0, bc_lo='none', bc_hi='none', solid=None):
     """
     MUSCL reconstruction of phi at the n+1 faces along `axis` (n nodes).
 
@@ -2517,6 +2621,9 @@ def _muscl_faces(phi, limiter, axis=0, bc_lo='none', bc_hi='none'):
     (zero gradient).  Replicated ghosts give a zero limited slope in the
     boundary cells, so the scheme falls back to first-order upwind there.
     In 2D the reconstruction is applied dimension by dimension.
+
+    Next to a solid node the slope is zero and both states on the shared
+    face take the fluid value.
     """
     n  = phi.shape[axis]
     sl = lambda a, i, j: a[_axis_slice(a.ndim, axis, i, j)]     # views, no copy
@@ -2533,9 +2640,17 @@ def _muscl_faces(phi, limiter, axis=0, bc_lo='none', bc_hi='none'):
     pc  = sl(p, 1, m - 1)                                   # nodes -1 .. n
     dm  = pc - sl(p, 0, m - 2)
     dp  = sl(p, 2, m) - pc
+    if solid is not None:
+        s_lo, s_hi = _solid_neighbors(solid, axis, bc_lo, bc_hi)
+        dm = np.where(_ghost_pad(s_lo, axis, bc_lo, bc_hi), 0.0, dm)
+        dp = np.where(_ghost_pad(s_hi, axis, bc_lo, bc_hi), 0.0, dp)
     sig = _limited_slope(dm, dp, limiter)
     uL  = sl(pc, 0, n + 1) + 0.5 * sl(sig, 0, n + 1)
     uR  = sl(pc, 1, n + 2) - 0.5 * sl(sig, 1, n + 2)
+    if solid is not None:
+        ext  = _ghost_pad(solid, axis, bc_lo, bc_hi)
+        s_l, s_r = sl(ext, 0, n + 1), sl(ext, 1, n + 2)
+        uL, uR = np.where(s_l & ~s_r, uR, uL), np.where(s_r & ~s_l, uL, uR)
     return uL, uR
 
 
@@ -2551,25 +2666,27 @@ def _muscl_faces_1d(phi, limiter, bc_lo='none', bc_hi='none'):
     return _muscl_faces(phi, limiter, 0, bc_lo, bc_hi)
 
 
-def _convect_limited(phi, c, d, limiter, axis=0, bc_lo='none', bc_hi='none'):
+def _convect_limited(phi, c, d, limiter, axis=0, bc_lo='none', bc_hi='none',
+                     solid=None):
     """
     Convective form  c * dphi/d{axis}  with limited (TVD) MUSCL reconstruction.
     Upwind side chosen by sign(c) at the node.  For constant c this is the
     standard conservative MUSCL scheme for linear advection.
     """
     n      = phi.shape[axis]
-    uL, uR = _muscl_faces(phi, limiter, axis, bc_lo, bc_hi)
+    uL, uR = _muscl_faces(phi, limiter, axis, bc_lo, bc_hi, solid)
     hi, lo = _axis_slice(phi.ndim, axis, 1, n + 1), _axis_slice(phi.ndim, axis, 0, n)
     d_pos  = (uL[hi] - uL[lo]) / d                                  # c >= 0
     d_neg  = (uR[hi] - uR[lo]) / d                                  # c <  0
     return c * np.where(c >= 0, d_pos, d_neg)
 
 
-def _convect_limited_1d(phi, c, dx, limiter, bc_lo='none', bc_hi='none'):
-    return _convect_limited(phi, c, dx, limiter, 0, bc_lo, bc_hi)
+def _convect_limited_1d(phi, c, dx, limiter, bc_lo='none', bc_hi='none', solid=None):
+    return _convect_limited(phi, c, dx, limiter, 0, bc_lo, bc_hi, solid)
 
 
-def _flux_limited(flux_fn, phi, d, limiter, axis=0, bc_lo='none', bc_hi='none'):
+def _flux_limited(flux_fn, phi, d, limiter, axis=0, bc_lo='none', bc_hi='none',
+                  solid=None):
     """
     dF/d{axis} with limited MUSCL face states and the local Lax-Friedrichs
     (Rusanov) face flux
@@ -2581,20 +2698,21 @@ def _flux_limited(flux_fn, phi, d, limiter, axis=0, bc_lo='none', bc_hi='none'):
     reconstructed states.
     """
     n      = phi.shape[axis]
-    uL, uR = _muscl_faces(phi, limiter, axis, bc_lo, bc_hi)
+    uL, uR = _muscl_faces(phi, limiter, axis, bc_lo, bc_hi, solid)
     FL, FR = flux_fn(uL), flux_fn(uR)
     alpha  = np.maximum(np.abs(_wave_speed(flux_fn, uL)),
                         np.abs(_wave_speed(flux_fn, uR)))
     Fh     = 0.5 * (FL + FR) - 0.5 * alpha * (uR - uL)
+    Fh     = _close_faces(Fh, solid, axis, bc_lo, bc_hi)
     return (Fh[_axis_slice(Fh.ndim, axis, 1, n + 1)]
             - Fh[_axis_slice(Fh.ndim, axis, 0, n)]) / d
 
 
-def _flux_limited_1d(flux_fn, phi, dx, limiter, bc_lo='none', bc_hi='none'):
-    return _flux_limited(flux_fn, phi, dx, limiter, 0, bc_lo, bc_hi)
+def _flux_limited_1d(flux_fn, phi, dx, limiter, bc_lo='none', bc_hi='none', solid=None):
+    return _flux_limited(flux_fn, phi, dx, limiter, 0, bc_lo, bc_hi, solid)
 
 
-def _diffuse_1d(phi, D, dx, lo=('none', 0.0), hi=('none', 0.0)):
+def _diffuse_1d(phi, D, dx, lo=('none', 0.0), hi=('none', 0.0), solid=None):
     """
     Conservative central d(D·dphi/dx)/dx in 1D.
 
@@ -2607,9 +2725,13 @@ def _diffuse_1d(phi, D, dx, lo=('none', 0.0), hi=('none', 0.0)):
       'dirichlet' / 'none'  -- mirror ghost with g = 0 (zero flux).  Dirichlet
                                rows are overwritten by _apply_bcs; a side with
                                no BC is therefore a natural zero-flux wall.
+
+    solid : bool array | None -- no flux crosses a face shared with a solid node.
     """
     phi = np.asarray(phi, dtype=float)
     D   = np.broadcast_to(np.asarray(D, dtype=float), phi.shape)
+    if solid is not None:
+        return _diffuse_2d(phi, D, dx, 0, lo[0], hi[0], lo[1], hi[1], solid)
     if lo[0] == 'periodic':
         g_lo, D_lo = phi[-1], D[-1]
     else:
@@ -2625,7 +2747,23 @@ def _diffuse_1d(phi, D, dx, lo=('none', 0.0), hi=('none', 0.0)):
     return (D_r * (p[2:] - p[1:-1]) - D_l * (p[1:-1] - p[:-2])) / dx**2
 
 
-def _diffuse_2d(phi, D, d, axis, bc_lo='none', bc_hi='none', g_lo=0.0, g_hi=0.0):
+def _open_edges(arr, solid, axis):
+    """
+    arr as seen by the mirror ghosts, which copy node 1 (or n-2).  If that
+    node is solid, the edge node's own value is used instead.
+    """
+    if solid is None:
+        return arr
+    arr = arr.copy()
+    ix  = lambda i: _axis_slice(arr.ndim, axis, i, i + 1)
+    n   = arr.shape[axis]
+    for edge, inner in ((0, 1), (n - 1, n - 2)):
+        arr[ix(inner)] = np.where(solid[ix(inner)], arr[ix(edge)], arr[ix(inner)])
+    return arr
+
+
+def _diffuse_2d(phi, D, d, axis, bc_lo='none', bc_hi='none', g_lo=0.0, g_hi=0.0,
+                solid=None):
     """
     Conservative central d(D*dphi/d{axis})/d{axis} in 2D.
 
@@ -2633,11 +2771,15 @@ def _diffuse_2d(phi, D, d, axis, bc_lo='none', bc_hi='none', g_lo=0.0, g_hi=0.0)
     wrap; all other edges use the mirror ghost phi[1] + 2*d*g with g the
     outward normal derivative (array along the edge, 0 = zero flux).
     Dirichlet rows are overwritten afterwards by _apply_bcs.
+
+    solid : bool array | None -- no flux crosses a face shared with a solid
+    node; values of phi and D inside the solid are never used.
     """
     n       = phi.shape[axis]
     D       = np.broadcast_to(np.asarray(D, dtype=float), phi.shape)
-    p_lo, p_hi = _mirror_ghosts(phi, axis, bc_lo, bc_hi, d, g_lo, g_hi)
-    D_lo, D_hi = _mirror_ghosts(D,   axis, bc_lo, bc_hi)
+    p_lo, p_hi = _mirror_ghosts(_open_edges(phi, solid, axis), axis,
+                                bc_lo, bc_hi, d, g_lo, g_hi)
+    D_lo, D_hi = _mirror_ghosts(_open_edges(D, solid, axis), axis, bc_lo, bc_hi)
     phi_ext = np.concatenate([p_lo, phi, p_hi], axis=axis)
     D_ext   = np.concatenate([D_lo, D,   D_hi], axis=axis)
 
@@ -2645,8 +2787,12 @@ def _diffuse_2d(phi, D, d, axis, bc_lo='none', bc_hi='none', g_lo=0.0, g_hi=0.0)
     phi_r = np.take(phi_ext, range(2, n+2), axis=axis)
     phi_l = np.take(phi_ext, range(0, n),   axis=axis)
     D_c   = np.take(D_ext,   range(1, n+1), axis=axis)
-    D_r   = 0.5 * (D_c + np.take(D_ext, range(2, n+2), axis=axis))
-    D_l   = 0.5 * (D_c + np.take(D_ext, range(0, n),   axis=axis))
+    D_nr  = np.take(D_ext,   range(2, n+2), axis=axis)
+    D_nl  = np.take(D_ext,   range(0, n),   axis=axis)
+    phi_l, phi_r = _wall_values(phi_l, phi_c, phi_r, solid, axis, bc_lo, bc_hi)
+    D_nl, D_nr   = _wall_values(D_nl,  D_c,   D_nr,  solid, axis, bc_lo, bc_hi)
+    D_r   = 0.5 * (D_c + D_nr)
+    D_l   = 0.5 * (D_c + D_nl)
 
     return (D_r * (phi_r - phi_c) - D_l * (phi_c - phi_l)) / d**2
 

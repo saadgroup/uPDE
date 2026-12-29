@@ -150,7 +150,8 @@ mask[0, :ny//2] = True
 eq.set_bc(mask=mask, kind='dirichlet', value=2.0)
 
 # Interior obstacle (2D):
-eq.set_interior_bc(mask, kind='dirichlet', value=0.0)
+eq.set_interior_bc(mask, kind='dirichlet', value=0.0)   # fixed value inside
+eq.set_interior_bc(mask, kind='neumann')                # insulating, zero flux; takes no value
 
 ━━━ INITIAL CONDITIONS ━━━
 eq.set_ic(0.0)

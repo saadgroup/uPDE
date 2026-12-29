@@ -415,13 +415,22 @@ evaluation — useful for obstacles, cylinders, and inclusions.
 cyl = (X - cx)**2 + (Y - cy)**2 < radius**2
 eq.set_interior_bc(cyl, kind='dirichlet', value=0.0)
 
-# Insulating inclusion — zero flux (approximate)
+# Insulating inclusion — zero flux
 eq.set_interior_bc(inclusion_mask, kind='neumann')
 ```
 
-**Limitations:** the mask representation is first-order accurate (staircase surface).
-The Neumann condition freezes the interior RHS to zero, which approximates
-$\partial\phi/\partial n = 0$ but does not enforce it exactly on curved boundaries.
+With `kind='neumann'`, no flux crosses the faces between masked and unmasked nodes, so the
+wall lies halfway between them. Diffusive and `add_flux` fluxes through it are exactly
+zero; `add_advection` and the operators `Dx`, `Dy` see a zero gradient. It takes no value.
+Inside the obstacle the solution keeps its initial value, which has no effect outside:
+mask it when plotting, e.g. `np.where(mask, np.nan, sol.T[:, :, -1])`.
+
+In `add_term`, apply operators to the field itself: write `Dx(p)/rho`, not `Dx(p/rho)`.
+uPDE uses the obstacle of the field being differentiated, so `Dx(p)` in a momentum
+equation sees the walls of `p`.
+
+**Limitation:** curved obstacles are represented by a staircase, so the position of the
+wall is accurate to one grid spacing.
 
 ---
 

@@ -19,6 +19,9 @@
 - `method='auto'` could treat a nonlinear problem as linear and miss a source term.
 - Newton could stall when the guess did not match the boundary values.
 - `iterative=True` stalled or crashed on problems in SI units.
+- `set_interior_bc(kind='neumann')` held the obstacle at its initial value, so it leaked. It
+  is now a zero-flux wall. Flow past a body with a Neumann pressure condition changes: the
+  pressure is no longer fixed inside the body.
 - Periodic examples, the README and the web builder included both endpoints of the grid,
   which made the domain one cell too long. They now use `endpoint=False`.
 
