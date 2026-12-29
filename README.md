@@ -471,7 +471,7 @@ Notes:
 - In 2D the reconstruction is applied dimension by dimension (along $x$, then along $y$).
 - Boundary cells fall back to first-order upwind (except with periodic BCs).
 - Limited schemes are nonlinear in $\phi$ even for linear advection, so
-  `solve_steady(method='auto')` uses the Newton solver.
+  do not use `solve_steady(method='linear')` with them.
 - The no-new-oscillations property is formally guaranteed with strong-stability-preserving
   (SSP) time integrators. The adaptive `solve_ivp` methods are not SSP but behave well at
   typical tolerances.
@@ -507,24 +507,29 @@ sol = PDESystem([eqA, eqB]).solve_steady(guess={'cA': 1.0, 'cB': 1.0})
 
 | Method | Algorithm | Use when |
 |--------|-----------|----------|
-| `'auto'` (default) | Tests the RHS for linearity, then picks one of the two below | Almost always |
-| `'linear'` | One sparse linear solve | The RHS is linear in the fields |
-| `'nonlinear'` | Sparse Newton iteration; Jacobian by coloured finite differences | Nonlinear sources, coefficients, or coupling |
+| `'auto'` (default) | Sparse Newton; Jacobian by coloured finite differences | Almost always |
+| `'nonlinear'` | Same as `'auto'` | |
+| `'linear'` | One sparse linear solve | The problem is known to be linear |
 
-For large linear 2D problems, `iterative=True` replaces the direct sparse LU with GMRES,
+Newton takes a single step on a linear problem, so `'auto'` costs the same as `'linear'`.
+If the problem has more than one steady state, `guess` decides which one Newton finds.
+
+For large linear 2D problems, `iterative=True` solves the problem as linear with GMRES,
 preconditioned by algebraic multigrid if the optional package `pyamg` is installed
 (`pip install pyamg`) and by incomplete LU otherwise. If GMRES does not converge, uPDE
 warns and uses the direct solver.
 
 `tol` (default `1e-8`) and `maxiter` (default 50) control the Newton iterations only.
-A linear solve has no use for them.
+Newton stops when its correction to each field is below `tol` times that field's largest
+value. A linear solve has no use for either.
 
 Check `sol.success`, and `sol.message` for the reason. For a linear solve, `success` means
 the residual is at the roundoff level for the problem's own units and grid; a residual far
 above roundoff means the problem was not actually linear. `sol.residual`
 ($\max|\mathrm{RHS}(\phi)|$) has the units of the RHS and its roundoff floor grows as
-$D\phi/\Delta x^2$, so do not compare it with a fixed number. A steady state must exist for the problem as posed: for example, pure
-diffusion with Neumann conditions on every boundary has no unique steady solution.
+$D\phi/\Delta x^2$, so do not compare it with a fixed number.
+
+A steady state must exist for the problem as posed: for example, pure diffusion with Neumann conditions on every boundary has no unique steady solution.
 
 ---
 
@@ -1112,7 +1117,7 @@ Returned by `solve_steady()`:
 | Attribute | Description |
 |-----------|-------------|
 | `sol.<field>` | Steady field — shape `(nx,)` in 1D, `(nx, ny)` in 2D |
-| `sol.success` | Linear: residual at roundoff (direct) or GMRES tolerance. Nonlinear: Newton reached `tol` |
+| `sol.success` | Linear: residual at roundoff (direct) or GMRES tolerance. Nonlinear: relative Newton correction below `tol` |
 | `sol.message` | Solver status string |
 | `sol.residual` | $\max\lvert\mathrm{RHS}(\phi)\rvert$ at the solution |
 | `sol.solver` | `'linear'` or `'nonlinear'` — the path actually taken |

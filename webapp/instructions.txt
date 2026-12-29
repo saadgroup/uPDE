@@ -181,11 +181,11 @@ sol = eq.solve_steady(guess=np.linspace(1,0,nx))
 sol = PDESystem([eq_A, eq_B]).solve_steady(               # coupled fields
     guess={'cA': np.linspace(5,0,nx), 'cB': np.zeros(nx)},
 )
-method options: 'auto' (default — detects linearity), 'linear', 'nonlinear'
-  'auto'      — use this almost always
+method options: 'auto' (default), 'linear', 'nonlinear'
+  'auto'      — sparse Newton; use this almost always, linear or not
   'linear'    — one sparse linear solve; add iterative=True for large 2D grids
-  'nonlinear' — sparse Newton; maxiter=50 by default
-tol=1e-8 (default) — Newton only; linear solves ignore it
+  'nonlinear' — same as 'auto'; maxiter=50 by default
+tol=1e-8 (default) — Newton only, relative change in each field; linear solves ignore it
 guess: scalar or ndarray for eq.solve_steady; dict {field: scalar|ndarray} for
 PDESystem.solve_steady. NOT a callable — evaluate it first:
   guess=np.sin(np.pi*x)                        # 1D

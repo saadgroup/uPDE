@@ -13,7 +13,7 @@ Covers
   sparsity            — widened pattern for limited schemes, periodic wrap;
                         the pattern covers the true (numerical) Jacobian in
                         1D and 2D for every scheme
-  steady              — 'auto' detects the limiter nonlinearity
+  steady              — 'auto' converges with a (nonlinear) limiter
   2D                  — TVD, accuracy, y-uniform 2D == 1D, flux == advection
   API                 — unknown scheme -> ValueError; factories pass scheme
 """
