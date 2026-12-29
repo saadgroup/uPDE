@@ -92,6 +92,7 @@ Example — 1D coupled reaction-diffusion
 """
 
 import inspect
+import warnings
 import numpy as np
 from scipy.integrate import solve_ivp
 
@@ -511,10 +512,14 @@ class PDESteadySolution:
     Attributes
     ----------
     <field>  : (nx,) for 1D, (nx, ny) for 2D — steady-state field, by name
-    success  : bool   — did the solver converge?
-    message  : str    — convergence message
-    residual : float  — max|RHS(phi)| at the solution
-    nfev     : int    — number of RHS evaluations (0 for direct sparse solve)
+    success  : bool   — linear: residual is at the roundoff level (direct) or
+                        GMRES tolerance (iterative=True).
+                        nonlinear: Newton reached max|RHS| < tol.
+    message  : str    — what the solver did
+    residual : float  — max|RHS(phi)| at the solution.  Has the units of the
+                        RHS and a roundoff floor that grows as D·phi/dx², so
+                        do not compare it with a fixed number; use success.
+    nfev     : int    — number of RHS evaluations
     solver   : str    — 'linear' or 'nonlinear' (which path was taken)
     raw      : scipy result object | None  (None for direct sparse solve)
     """
@@ -1191,7 +1196,8 @@ class PDE:
             )
         return PDESystem([self]).solve(t_span, **kwargs)
 
-    def solve_steady(self, guess=None, method='auto', tol=1e-8, **kwargs):
+    def solve_steady(self, guess=None, method='auto', tol=1e-8, iterative=False,
+                     **kwargs):
         """
         Solve for the steady state: RHS(phi) = 0.
 
@@ -1206,7 +1212,11 @@ class PDE:
                  'linear'    — force sparse direct solver (linear only)
                  'nonlinear' — force sparse Newton solver
         tol    : float
-                 Solver tolerance.
+                 Newton tolerance on max|RHS|.  Not used by linear solves.
+        iterative : bool
+                 Only used when the linear solver runs.  False (default) uses
+                 a direct sparse solve; True uses preconditioned GMRES, for
+                 large 2D grids (install pyamg for the AMG preconditioner).
         **kwargs
                  Forwarded to PDESystem.solve_steady.
 
@@ -1239,6 +1249,7 @@ class PDE:
             guess={self.field: guess} if guess is not None else None,
             method=method,
             tol=tol,
+            iterative=iterative,
             **kwargs,
         )
 
@@ -1522,11 +1533,12 @@ def _solve_linear_sparse(rhs_steady_fn, N, sparsity, iterative=False):
     ----------
     iterative : bool
         False (default) — use spsolve (direct sparse LU).
-        True            — use AMG-preconditioned GMRES (pyamg) or
-                          ILU-preconditioned GMRES (scipy fallback).
-                          Faster for large 2-D problems (>100×100).
+        True            — use GMRES on the row-scaled system, preconditioned
+                          by AMG (pyamg) or ILU (scipy).  Falls back to
+                          spsolve with a warning if GMRES does not converge.
 
-    Returns (x, fun, nfev).
+    Returns (x, fun, nfev, success, message).  ``fun`` is evaluated with the
+    real RHS, not A·x - b, so it exposes a problem that is not linear.
     """
     b    = -rhs_steady_fn(np.zeros(N))   # b = -F(0)
     nfev = 1
@@ -1590,27 +1602,115 @@ def _solve_linear_sparse(rhs_steady_fn, N, sparsity, iterative=False):
     A_csr = _sp2.csr_matrix((all_vals, (all_rows, all_cols)), shape=(N, N))
 
     # ── Solve ─────────────────────────────────────────────────────────────────
-    if not iterative:
+    label, note, converged = 'spsolve', '', False
+    if iterative:
+        x, label, converged = _gmres_scaled(A_csr, b)
+        if not converged:
+            warnings.warn(
+                f"{label} did not converge; using the direct solver (spsolve) "
+                f"instead.", RuntimeWarning, stacklevel=4)
+            note  = f' ({label} did not converge)'
+            label = 'spsolve'
+    if not converged:
         x = spsolve(A_csr, b)
-    else:
-        try:
-            import pyamg
-            ml  = pyamg.smoothed_aggregation_solver(A_csr)
-            M   = ml.aspreconditioner()
-            x, info = spla.gmres(A_csr, b, M=M, rtol=1e-10, maxiter=500)
-            if info != 0:
-                x = spsolve(A_csr, b)   # fallback
-        except ImportError:
-            # ILU preconditioned GMRES
-            ilu = spla.spilu(A_csr.tocsc(), fill_factor=10)
-            M   = spla.LinearOperator((N, N), ilu.solve)
-            x, info = spla.gmres(A_csr, b, M=M, rtol=1e-10, maxiter=500)
-            if info != 0:
-                x = spsolve(A_csr, b)   # fallback
 
-    fun  = rhs_steady_fn(x)
+    fun   = rhs_steady_fn(x)
     nfev += 1
-    return x, fun, nfev
+
+    if not np.all(np.isfinite(x)):
+        return x, fun, nfev, False, (
+            f'{label}{note}: singular system, no unique steady solution')
+
+    if converged:
+        success = _residual_ok_iterative(A_csr, x, b, fun)
+        level   = 'GMRES tolerance'
+    else:
+        success = _residual_at_roundoff(A_csr, x, b, fun)
+        level   = 'roundoff'
+        if not success:
+            # Probing recovers A only to roundoff in F.  When b is large that
+            # can dominate, and one step of iterative refinement removes it.
+            # It cannot repair a problem that is not linear.
+            x2    = x + spsolve(A_csr, -fun)
+            fun2  = rhs_steady_fn(x2)
+            nfev += 1
+            if (np.all(np.isfinite(x2))
+                    and _residual_at_roundoff(A_csr, x2, b, fun2)):
+                x, fun, success = x2, fun2, True
+
+    norm = float(np.max(np.abs(fun)))
+    if success:
+        msg = f'{label}{note}: solved, residual at {level} (max|R|={norm:.2e})'
+    else:
+        msg = (f'{label}{note}: residual far above {level} (max|R|={norm:.2e}). '
+               f"The problem is probably nonlinear; use method='nonlinear'")
+    return x, fun, nfev, success, msg
+
+
+def _residual_at_roundoff(A, x, b, R, factor=1e3):
+    """
+    True if R = F(x) is no larger than the roundoff of evaluating A·x - b.
+
+    The floor  eps·(|A||x| + |b|)  is taken row by row, so the test does not
+    depend on units or grid spacing, and Dirichlet rows (coefficient 1) are not
+    mixed with interior rows (coefficient ~D/dx²).  Correct direct solves sit
+    at 0.4-2 times the floor; a nonlinear problem solved as linear is many
+    orders of magnitude above it.
+    """
+    floor = np.finfo(float).eps * (abs(A) @ np.abs(x) + np.abs(b))
+    return bool(np.all(np.abs(R) <= factor * floor))
+
+
+_GMRES_RTOL = 1e-10
+
+
+def _row_weights(A):
+    """1 / max|a_ij| for each row (1 for an empty row)."""
+    big = abs(A).max(axis=1).toarray().ravel()
+    return 1.0 / np.where(big > 0, big, 1.0)
+
+
+def _residual_ok_iterative(A, x, b, R):
+    """
+    Same purpose as _residual_at_roundoff for a GMRES solution, which carries
+    iterative error: compare row-scaled residuals with the GMRES tolerance.
+    """
+    w     = _row_weights(A)
+    scale = np.max(w * (abs(A) @ np.abs(x) + np.abs(b)))
+    return bool(np.max(w * np.abs(R)) <= 100 * _GMRES_RTOL * scale)
+
+
+def _gmres_scaled(A, b):
+    """
+    Preconditioned GMRES on the row-scaled system.  Returns (x, label, converged).
+
+    Dirichlet rows have coefficient 1 and interior rows ~D/dx², which can
+    differ by many orders of magnitude.  Without row scaling AMG-GMRES stalls
+    and the ILU factorisation breaks down.
+    """
+    N  = len(b)
+    w  = _row_weights(A)
+    As = (sp.diags(w) @ A).tocsr()
+    bs = w * b
+    try:
+        import pyamg
+    except ImportError:
+        pyamg = None
+    label = 'AMG-GMRES' if pyamg is not None else 'ILU-GMRES'
+    try:
+        if pyamg is not None:
+            M = pyamg.smoothed_aggregation_solver(As).aspreconditioner()
+        else:
+            M = spla.LinearOperator(
+                (N, N), spla.spilu(As.tocsc(), fill_factor=10).solve)
+        # maxiter counts restart cycles of 20 iterations each
+        try:
+            x, info = spla.gmres(As, bs, M=M, rtol=_GMRES_RTOL, maxiter=25)
+        except TypeError:       # scipy < 1.12 calls rtol 'tol'
+            x, info = spla.gmres(As, bs, M=M, tol=_GMRES_RTOL, maxiter=25)
+    except (RuntimeError, ValueError, np.linalg.LinAlgError):
+        return np.full(N, np.nan), label, False
+    return x, label, bool(info == 0 and np.all(np.isfinite(x)))
 
 
 def _assemble_jacobian_sparse(rhs_fn, y, sparsity, eps=1e-7):
@@ -1936,11 +2036,14 @@ class PDESystem:
                  Only used when method='linear'.
                  False (default) — spsolve (direct sparse LU).  Fast for small/
                                    medium grids; memory O(N^1.5) for 2D.
-                 True            — AMG-preconditioned GMRES (pyamg) if available,
-                                   else ILU-preconditioned GMRES (scipy).
-                                   Recommended for large 2D grids (>100×100).
+                 True            — GMRES, preconditioned by AMG if the optional
+                                   package pyamg is installed, else by ILU.
+                                   For large 2D grids.  Falls back to spsolve
+                                   with a warning if GMRES does not converge.
         tol    : float
-                 Solver tolerance.  Default 1e-8.
+                 Newton tolerance on max|RHS|.  Default 1e-8.  Not used by
+                 the linear solvers: a direct solve has no iterations to
+                 stop, and GMRES uses its own relative tolerance (1e-10).
         maxiter : int
                  Maximum Newton iterations for method='nonlinear'.  Default 50.
         **kwargs
@@ -1987,16 +2090,12 @@ class PDESystem:
 
         if method == 'linear':
             sparsity = _build_sparsity(self.equations)
-            x, fun, nfev = _solve_linear_sparse(
+            x, fun, nfev, success, message = _solve_linear_sparse(
                 self._rhs_steady, N, sparsity, iterative=iterative
             )
-            residual_norm = float(np.max(np.abs(fun)))
-            success = residual_norm < max(tol * 1e3, 1e-6)
-            solver_label = 'AMG/ILU-GMRES' if iterative else 'spsolve'
             return PDESteadySolution(
                 x=x, fun=fun, equations=self.equations,
-                success=success,
-                message=f'Sparse {solver_label}, max|R|={residual_norm:.2e}',
+                success=success, message=message,
                 nfev=nfev, solver='linear', raw=None,
             )
 

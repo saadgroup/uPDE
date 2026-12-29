@@ -45,6 +45,7 @@ dependencies = [
 
 [project.optional-dependencies]
 cantera = ["cantera>=3.0"]
+amg = ["pyamg>=4.2"]
 dev = [
     "pytest>=7.0",
     "pytest-cov",

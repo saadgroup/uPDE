@@ -185,7 +185,7 @@ method options: 'auto' (default — detects linearity), 'linear', 'nonlinear'
   'auto'      — use this almost always
   'linear'    — one sparse linear solve; add iterative=True for large 2D grids
   'nonlinear' — sparse Newton; maxiter=50 by default
-tol=1e-8 (default)
+tol=1e-8 (default) — Newton only; linear solves ignore it
 guess: scalar or ndarray for eq.solve_steady; dict {field: scalar|ndarray} for
 PDESystem.solve_steady. NOT a callable — evaluate it first:
   guess=np.sin(np.pi*x)                        # 1D
@@ -194,8 +194,9 @@ The initial condition (set_ic) is NOT used by solve_steady.
 
 STEADY SOLUTION:
   sol.T        — shape (nx,) or (nx, ny) — NO time dimension
-  sol.success  — True if converged
-  sol.residual — max|RHS|, target < 1e-8
+  sol.success  — True if converged; this is the check to use
+  sol.message  — what the solver did, and why if success is False
+  sol.residual — max|RHS|, in the units of the RHS; do NOT compare with a fixed number
   sol.solver   — 'linear' or 'nonlinear' (path actually taken)
   sol.nfev     — number of RHS evaluations
 NEVER: sol.T[:,-1] on a steady solution

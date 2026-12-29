@@ -511,13 +511,19 @@ sol = PDESystem([eqA, eqB]).solve_steady(guess={'cA': 1.0, 'cB': 1.0})
 | `'linear'` | One sparse linear solve | The RHS is linear in the fields |
 | `'nonlinear'` | Sparse Newton iteration; Jacobian by coloured finite differences | Nonlinear sources, coefficients, or coupling |
 
-For large linear 2D problems, `iterative=True` (with `method='linear'`) replaces the
-direct sparse LU with GMRES, preconditioned by algebraic multigrid if `pyamg` is installed
-and by incomplete LU otherwise. `maxiter` (default 50) caps the Newton iterations and
-`tol` (default `1e-8`) sets the convergence tolerance.
+For large linear 2D problems, `iterative=True` replaces the direct sparse LU with GMRES,
+preconditioned by algebraic multigrid if the optional package `pyamg` is installed
+(`pip install pyamg`) and by incomplete LU otherwise. If GMRES does not converge, uPDE
+warns and uses the direct solver.
 
-Check convergence with `sol.success` and `sol.residual` ($\max|\mathrm{RHS}(\phi)|$ at the
-returned solution). A steady state must exist for the problem as posed: for example, pure
+`tol` (default `1e-8`) and `maxiter` (default 50) control the Newton iterations only.
+A linear solve has no use for them.
+
+Check `sol.success`, and `sol.message` for the reason. For a linear solve, `success` means
+the residual is at the roundoff level for the problem's own units and grid; a residual far
+above roundoff means the problem was not actually linear. `sol.residual`
+($\max|\mathrm{RHS}(\phi)|$) has the units of the RHS and its roundoff floor grows as
+$D\phi/\Delta x^2$, so do not compare it with a fixed number. A steady state must exist for the problem as posed: for example, pure
 diffusion with Neumann conditions on every boundary has no unique steady solution.
 
 ---
@@ -1066,7 +1072,7 @@ PDE(field, x, y=None)
 | `set_interior_bc(mask, kind, value=)` | Interior obstacle BC |
 | `set_ic(ic)` | Initial condition: scalar, array, or callable |
 | `solve(t_span, **kwargs)` | Solve directly (uncoupled equations only) |
-| `solve_steady(guess=None, method='auto', tol=1e-8, **kwargs)` | Steady state directly (uncoupled equations only) |
+| `solve_steady(guess=None, method='auto', tol=1e-8, iterative=False, maxiter=50)` | Steady state directly (uncoupled equations only) |
 
 ---
 
@@ -1086,7 +1092,7 @@ sol = PDESystem([eq1, eq2, ...]).solve_steady(guess=None, method='auto', tol=1e-
 Validates all field references at construction time.
 For `solve`, `**kwargs` are forwarded to `scipy.integrate.solve_ivp`.
 For `solve_steady`, `method` is `'auto'`, `'linear'`, or `'nonlinear'`; `iterative`
-applies to `'linear'` only and `maxiter` to `'nonlinear'` only.
+applies to linear solves only, and `tol` and `maxiter` to Newton only.
 See [Steady-State Problems](#steady-state-problems).
 
 ---
@@ -1106,7 +1112,7 @@ Returned by `solve_steady()`:
 | Attribute | Description |
 |-----------|-------------|
 | `sol.<field>` | Steady field — shape `(nx,)` in 1D, `(nx, ny)` in 2D |
-| `sol.success` | `True` if the solver converged |
+| `sol.success` | Linear: residual at roundoff (direct) or GMRES tolerance. Nonlinear: Newton reached `tol` |
 | `sol.message` | Solver status string |
 | `sol.residual` | $\max\lvert\mathrm{RHS}(\phi)\rvert$ at the solution |
 | `sol.solver` | `'linear'` or `'nonlinear'` — the path actually taken |
